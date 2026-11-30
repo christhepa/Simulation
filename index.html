@@ -47,8 +47,17 @@
 
         .buttons-grid {
             display: grid;
-            grid-template-columns: repeat(4, 1fr);
+            grid-template-columns: repeat(6, 1fr);
             gap: 28px;
+        }
+
+        .button-card {
+            grid-column: span 2;
+        }
+
+        .card-rhythm,
+        .card-twelve {
+            grid-column: span 3;
         }
 
         .button-card {
@@ -135,9 +144,19 @@
             color: #d32f2f;
         }
 
+        .card-twelve:hover h2 {
+            color: #2e7d32;
+        }
+
         @media (max-width: 1100px) {
             .buttons-grid {
                 grid-template-columns: repeat(2, 1fr);
+            }
+
+            .button-card,
+            .card-rhythm,
+            .card-twelve {
+                grid-column: span 1;
             }
 
             .button-card h2 {
@@ -175,7 +194,63 @@
 <body>
     <div class="container">
         <div class="buttons-grid">
-            <!-- Bedside Monitor -->
+            <div class="button-card card-rhythm">
+                <a href="EKG-Rhythm-Trainer.html">
+                    <svg class="icon" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+                        <defs>
+                            <linearGradient id="rhythmGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+                                <stop offset="0%" style="stop-color:#ffebee;stop-opacity:1" />
+                                <stop offset="100%" style="stop-color:#ffcdd2;stop-opacity:1" />
+                            </linearGradient>
+                            <pattern id="rhythmSmall" width="8" height="8" patternUnits="userSpaceOnUse">
+                                <path d="M 8 0 L 0 0 0 8" fill="none" stroke="#f3c4c4" stroke-width="0.6"/>
+                            </pattern>
+                            <pattern id="rhythmBig" width="40" height="40" patternUnits="userSpaceOnUse">
+                                <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e08a8a" stroke-width="0.9"/>
+                            </pattern>
+                        </defs>
+                        <rect x="20" y="40" width="160" height="120" rx="12" fill="url(#rhythmGrad)" stroke="#e53935" stroke-width="3"/>
+                        <rect x="32" y="48" width="136" height="104" rx="6" fill="#fff7f7" stroke="#e53935" stroke-width="2"/>
+                        <rect x="32" y="48" width="136" height="104" rx="6" fill="url(#rhythmSmall)"/>
+                        <rect x="32" y="48" width="136" height="104" rx="6" fill="url(#rhythmBig)"/>
+                        <text x="38" y="62" font-size="9" fill="#b71c1c" font-weight="bold">II</text>
+                        <g stroke="#00838f" stroke-width="1.5" opacity="0.85">
+                            <line x1="63" y1="56" x2="63" y2="144"/>
+                            <line x1="127" y1="56" x2="127" y2="144"/>
+                            <line x1="63" y1="134" x2="127" y2="134"/>
+                        </g>
+                        <polyline points="36,105 42,105 46,100 50,105 56,105 59,108 63,73 67,117 70,105 78,105 84,98 90,98 96,105 102,105 106,105 110,100 114,105 120,105 123,108 127,73 131,117 134,105 142,105 148,98 154,98 160,105 164,105"
+                                  fill="none" stroke="#222" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <h2>EKG Rhythm Trainer</h2>
+                </a>
+            </div>
+
+            <div class="button-card card-twelve">
+                <a href="12-Lead-Trainer.html">
+                    <svg class="icon" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+                        <defs>
+                            <linearGradient id="twelveGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+                                <stop offset="0%" style="stop-color:#e8f5e9;stop-opacity:1" />
+                                <stop offset="100%" style="stop-color:#c8e6c9;stop-opacity:1" />
+                            </linearGradient>
+                        </defs>
+                        <rect x="15" y="35" width="170" height="130" rx="12" fill="url(#twelveGrad)" stroke="#2e7d32" stroke-width="3"/>
+                        <rect x="25" y="45" width="150" height="110" rx="6" fill="#fffdf7" stroke="#2e7d32" stroke-width="2"/>
+                        <g stroke="#2e7d32" stroke-width="1.2" fill="none" stroke-linejoin="round" stroke-linecap="round">
+                            <polyline points="32,70 52,70 56,64 60,76 64,70 80,70"/>
+                            <polyline points="88,70 108,70 112,64 116,76 120,70 136,70"/>
+                            <polyline points="144,70 164,70 168,64 172,76 176,70"/>
+                            <polyline points="32,108 52,108 56,102 60,114 64,108 80,108"/>
+                            <polyline points="88,108 108,108 112,102 116,114 120,108 136,108"/>
+                            <polyline points="144,108 164,108 168,102 172,114 176,108"/>
+                        </g>
+                        <text x="100" y="172" font-size="14" fill="#1b5e20" text-anchor="middle" font-weight="bold">12-LEAD</text>
+                    </svg>
+                    <h2>12-Lead Trainer</h2>
+                </a>
+            </div>
+
             <div class="button-card card-monitor">
                 <a href="Monitor-Sim.html">
                     <svg class="icon" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
@@ -198,7 +273,6 @@
                 </a>
             </div>
 
-            <!-- Telemetry -->
             <div class="button-card card-telemetry">
                 <a href="Telemetry-Sim.html">
                     <svg class="icon" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
@@ -238,7 +312,6 @@
                 </a>
             </div>
 
-            <!-- EMR -->
             <div class="button-card card-emr">
                 <a href="EMR-Sim.html">
                     <svg class="icon" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
@@ -268,39 +341,6 @@
                         <text x="155" y="160" font-size="12" fill="white" text-anchor="middle" font-weight="bold">✓</text>
                     </svg>
                     <h2>EMR</h2>
-                </a>
-            </div>
-
-            <!-- EKG Rhythm Trainer -->
-            <div class="button-card card-rhythm">
-                <a href="EKG-Rhythm-Trainer.html">
-                    <svg class="icon" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
-                        <defs>
-                            <linearGradient id="rhythmGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                                <stop offset="0%" style="stop-color:#ffebee;stop-opacity:1" />
-                                <stop offset="100%" style="stop-color:#ffcdd2;stop-opacity:1" />
-                            </linearGradient>
-                            <pattern id="rhythmSmall" width="8" height="8" patternUnits="userSpaceOnUse">
-                                <path d="M 8 0 L 0 0 0 8" fill="none" stroke="#f3c4c4" stroke-width="0.6"/>
-                            </pattern>
-                            <pattern id="rhythmBig" width="40" height="40" patternUnits="userSpaceOnUse">
-                                <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e08a8a" stroke-width="0.9"/>
-                            </pattern>
-                        </defs>
-                        <rect x="20" y="40" width="160" height="120" rx="12" fill="url(#rhythmGrad)" stroke="#e53935" stroke-width="3"/>
-                        <rect x="32" y="48" width="136" height="104" rx="6" fill="#fff7f7" stroke="#e53935" stroke-width="2"/>
-                        <rect x="32" y="48" width="136" height="104" rx="6" fill="url(#rhythmSmall)"/>
-                        <rect x="32" y="48" width="136" height="104" rx="6" fill="url(#rhythmBig)"/>
-                        <text x="38" y="62" font-size="9" fill="#b71c1c" font-weight="bold">II</text>
-                        <g stroke="#00838f" stroke-width="1.5" opacity="0.85">
-                            <line x1="63" y1="56" x2="63" y2="144"/>
-                            <line x1="127" y1="56" x2="127" y2="144"/>
-                            <line x1="63" y1="134" x2="127" y2="134"/>
-                        </g>
-                        <polyline points="36,105 42,105 46,100 50,105 56,105 59,108 63,73 67,117 70,105 78,105 84,98 90,98 96,105 102,105 106,105 110,100 114,105 120,105 123,108 127,73 131,117 134,105 142,105 148,98 154,98 160,105 164,105"
-                                  fill="none" stroke="#222" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                    <h2>EKG Rhythm Trainer</h2>
                 </a>
             </div>
         </div>

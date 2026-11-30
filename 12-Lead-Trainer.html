@@ -212,43 +212,10 @@ html[data-ui=phone][data-orient=landscape] header h1{font-size:15px}
 html[data-ui=phone][data-orient=landscape] .card{padding:10px}
 
   /* ---- Access gate (same methodology as EMR-Sim.html / EKG Rhythm Trainer) ---- */
-  #twelveGate{
-    position:fixed;inset:0;z-index:9999;
-    background:linear-gradient(135deg,#003366 0%,#1a4a7a 100%);
-    display:flex;align-items:center;justify-content:center;
-    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',sans-serif;
-    padding:20px;box-sizing:border-box;
-  }
-  #twelveGate .gate-box{
-    background:#fff;border-radius:16px;padding:40px 36px;
-    box-shadow:0 12px 40px rgba(0,0,0,0.25);
-    max-width:360px;width:100%;text-align:center;box-sizing:border-box;
-  }
-  #twelveGate h2{margin:0 0 8px;font-size:1.4em;color:#1a2530;font-weight:700;letter-spacing:normal;text-transform:none;}
-  #twelveGate input[type="password"]{
-    width:100%;padding:10px 12px;font-size:16px;border:1px solid #9fabb5;
-    border-radius:6px;margin:0 0 12px;box-sizing:border-box;background:#fff;color:#1a2530;
-    font-family:inherit;display:block;
-  }
-  #twelveGate button{
-    width:100%;padding:10px;font-size:14px;font-weight:600;color:#fff;
-    background:#00629b;border:none;border-radius:6px;cursor:pointer;font-family:inherit;display:block;
-  }
-  #twelveGate button:hover{background:#003865;}
-  #twelveGate .gate-error{color:#c8102e;font-size:12.5px;margin:10px 0 0;display:none;}
 </style>
 </head>
 <body>
-<div id="twelveGate">
-  <div class="gate-box">
-    <h2>Enter your password</h2>
-    <input type="password" id="twelveGatePassword" placeholder="Password" autocomplete="off">
-    <button type="button" id="twelveGateSubmit">Enter</button>
-    <p class="gate-error" id="twelveGateError">Incorrect password. Try again.</p>
-  </div>
-</div>
-
-<div id="appMain" style="display:none;">
+<div id="appMain" style="display:contents;">
 
 <header>
   <h1>12-Lead <span>EKG Trainer</span></h1>
@@ -277,7 +244,6 @@ html[data-ui=phone][data-orient=landscape] .card{padding:10px}
         <button class="btn toggle hidden" id="sFreeze">Freeze</button>
       </div>
       <div id="sView"></div>
-      <div class="legend">Standard 3 × 4 format · 25 mm/s · 10 mm/mV · each column = 2.5 s (all 12 leads recorded simultaneously) · rhythm strip = lead II, 10 s · 1 small box = 40 ms / 0.1 mV · 1 large box = 200 ms / 0.5 mV</div>
       <table class="crit" id="sCrit"></table>
     </div>
   </section>
@@ -1066,7 +1032,7 @@ class TwelveView{
   updateReadout(){
     if(!this.calipers){ this.readout.textContent=''; return; }
     const mm=Math.abs(this.cal.b-this.cal.a), s=mm/MM_PER_S;
-    this.readout.textContent='Calipers: '+Math.round(s*1000)+' ms · '+mm.toFixed(1)+' small boxes'+(s>0.15?' · if R–R, rate ≈ '+Math.round(60/s)+'/min':'')+'  — drag a line to move it, or drag on the tracing to measure';
+    this.readout.textContent='Calipers: '+Math.round(s*1000)+' ms';
   }
   mmFromEvent(e){ const r=this.canvas.getBoundingClientRect(); return Math.max(0,Math.min(PAGE_MM,(e.clientX-r.left)/this.ppm-LEFT_MM)); }
   pDown(e){
@@ -1292,33 +1258,6 @@ function initHeader(){
 }
 initHeader(); initStudy(); initQuiz(); requestAnimationFrame(frame);
 Device.onChange(()=>views.forEach(v=>v.resize(true)));
-</script>
-<script>
-(function(){
-  'use strict';
-  var ACCESS_PASSWORD = "12345";
-  var SESSION_KEY = "twelveLeadTrainerAuth";
-  var gate = document.getElementById('twelveGate');
-  var main = document.getElementById('appMain');
-  var pwInput = document.getElementById('twelveGatePassword');
-  var errorMsg = document.getElementById('twelveGateError');
-  var submitBtn = document.getElementById('twelveGateSubmit');
-  function grantAccess(){
-    try{ sessionStorage.setItem(SESSION_KEY, 'granted'); }catch(e){}
-    gate.style.display = 'none';
-    main.style.display = 'contents';
-    try{ window.dispatchEvent(new Event('resize')); }catch(e){}
-  }
-  function attempt(){
-    if (pwInput.value === ACCESS_PASSWORD){ grantAccess(); }
-    else { errorMsg.style.display = 'block'; pwInput.value = ''; pwInput.focus(); }
-  }
-  submitBtn.addEventListener('click', attempt);
-  pwInput.addEventListener('keydown', function(e){ if (e.key === 'Enter') attempt(); });
-  var alreadyGranted = false;
-  try{ alreadyGranted = sessionStorage.getItem(SESSION_KEY) === 'granted'; }catch(e){}
-  if (alreadyGranted){ grantAccess(); } else { pwInput.focus(); }
-})();
 </script>
 </body>
 </html>
