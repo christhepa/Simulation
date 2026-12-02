@@ -253,7 +253,9 @@
   .order-picker-label{display:block;font-size:11.5px;font-weight:700;color:var(--ink-dim);text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px;}
   .order-picker-sub{font-weight:500;text-transform:none;letter-spacing:0;color:var(--ink-faint);}
   .order-picker-actions{display:flex;gap:8px;flex-shrink:0;align-self:flex-end;}
-  .order-checklist{border:1px solid var(--border-strong);border-radius:6px;background:var(--panel);max-height:300px;overflow-y:auto;}
+  /* Auto-height: no fixed cap or inner scrollbar. The list grows as category groups are expanded,
+     and the surrounding tab panel provides the single page scroll. */
+  .order-checklist{border:1px solid var(--border-strong);border-radius:6px;background:var(--panel);height:auto;max-height:none;overflow:hidden;}
   .order-check-group{border-bottom:1px solid var(--border);}
   .order-check-group:last-child{border-bottom:none;}
   .order-check-group summary{
