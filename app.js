@@ -3228,6 +3228,64 @@ window.EKGEngine = {
     }];
   }
 
+  /* ---------------------------------------------------------------
+     CASE STAGE SEEDING
+     A patient (built-in or imported) may carry `caseStages`: the facilitator
+     stages that belong to the case itself, written in app.js alongside the
+     rest of the case. Each stage is
+       { label, cue?, profile:{compId:number}, textProfile:{panelId:text},
+         imaging:{ studyId:{images?, tracing?, findings?, impression?} } }
+     and has the same meaning as a stage built by hand in the Facilitator
+     Panel. The first stage is the baseline and is active at start.
+     Rules, so nothing a facilitator did is ever lost:
+       - no saved stages for the patient      -> seed them
+       - saved stages still exactly as seeded -> re-seed only if the case
+                                                 file's stages have changed
+       - facilitator edited the saved stages  -> never overwritten (the
+                                                 Facilitator Panel has a
+                                                 "Restore stages from case file"
+                                                 button to opt back in)
+  --------------------------------------------------------------- */
+  function cloneJson(v){ return JSON.parse(JSON.stringify(v)); }
+
+  function buildSeededLabEntry(p, prev){
+    const stages = p.caseStages.map(function(s, i){
+      const st = {
+        id: i===0 ? 'stage_baseline' : 'stage_seed'+(i+1),
+        label: (s && s.label) ? String(s.label) : (i===0 ? 'Baseline / Admission' : 'Stage '+(i+1)),
+        profile: cloneJson((s && s.profile) || {}),
+        textProfile: cloneJson((s && s.textProfile) || {})
+      };
+      if (s && s.imaging && Object.keys(s.imaging).length) st.imaging = cloneJson(s.imaging);
+      if (s && s.cue) st.cue = String(s.cue);
+      return st;
+    });
+    let active = stages[0].id;
+    if (prev && prev.activeStageId && stages.some(function(s){ return s.id===prev.activeStageId; })) active = prev.activeStageId;
+    return { activeStageId: active, stages: stages,
+             seed: { sig: JSON.stringify(p.caseStages), snap: JSON.stringify(stages) } };
+  }
+
+  /* The one-stage, all-blank entry the Facilitator Panel creates just by being opened. */
+  function isBlankDefaultLabEntry(entry){
+    if (!entry || !Array.isArray(entry.stages) || entry.stages.length!==1) return false;
+    const s = entry.stages[0];
+    return s.id==='stage_baseline' && s.label==='Baseline / Admission' &&
+      !Object.keys(s.profile||{}).length && !Object.keys(s.textProfile||{}).length &&
+      !(s.imaging && Object.keys(s.imaging).length);
+  }
+
+  function seedCaseStagesFor(p){
+    if (!p || !Array.isArray(p.caseStages) || !p.caseStages.length) return;
+    const entry = STATE.labOverrides[p.id];
+    if (entry && Array.isArray(entry.stages) && entry.stages.length){
+      const untouched = entry.seed ? (JSON.stringify(entry.stages)===entry.seed.snap) : isBlankDefaultLabEntry(entry);
+      if (!untouched) return;
+      if (entry.seed && entry.seed.sig===JSON.stringify(p.caseStages)) return;
+    }
+    STATE.labOverrides[p.id] = buildSeededLabEntry(p, entry);
+  }
+
   function initState(){
     const stored = loadStoredState();
     STATE.customPatients = (stored && Array.isArray(stored.customPatients)) ? stored.customPatients : [];
@@ -3257,6 +3315,7 @@ window.EKGEngine = {
       }
       if (!STATE.io[p.id]) STATE.io[p.id] = [];
     });
+    getAllPatients().forEach(function(p){ seedCaseStagesFor(p); });
     saveStoredState();
   }
 
@@ -3297,6 +3356,7 @@ window.EKGEngine = {
     STATE.orders[patient.id] = buildPriorOrders(patient);
     STATE.vitals[patient.id] = seedAdmissionVitals(patient);
     STATE.io[patient.id] = [];
+    seedCaseStagesFor(patient);
     saveStoredState();
   }
 
@@ -3620,6 +3680,7 @@ window.EKGEngine = {
       homeMeds: homeMeds,
       labProfile: f.labProfile || {},
       labTextProfile: f.labTextProfile || {},
+      caseStages: Array.isArray(f.caseStages) && f.caseStages.length ? f.caseStages : undefined,
       priorRecords: {
         labs: (f.priorRecords && f.priorRecords.labs) || [],
         imaging: (f.priorRecords && f.priorRecords.imaging) || [],
@@ -4090,6 +4151,45 @@ window.EKGEngine = {
     });
     Object.keys(parsed.labProfile||{}).forEach(function(k){
       if (!validComps[k]) problems.push('labProfile: "'+k+'" is not a known lab component id');
+    });
+    return problems.concat(validateCaseStages(parsed.caseStages));
+  }
+
+  /* Checks a patient's caseStages (see CASE STAGE SEEDING). Returns a list of
+     problems; empty means every id resolves to something the app can show. */
+  function validateCaseStages(stages){
+    const problems = [];
+    if (stages===undefined || stages===null) return problems;
+    if (!Array.isArray(stages) || !stages.length){ problems.push('caseStages: must be a non-empty list of stages'); return problems; }
+    const numeric = {}, textPanels = {};
+    Object.keys(LAB_PANELS).forEach(function(pid){
+      const panel = LAB_PANELS[pid];
+      if (panel.kind==='numeric') panel.components.forEach(function(c){ numeric[c.id]=true; });
+      else if (panel.kind==='text') textPanels[pid]=true;
+    });
+    const E = window.EKGEngine;
+    const ekgIds = {};
+    try{ if (E) E.patterns().forEach(function(x){ ekgIds[x.id]=true; }); }catch(e){}
+    stages.forEach(function(s, i){
+      const w = 'caseStages['+i+']';
+      if (!s || typeof s!=='object' || Array.isArray(s)){ problems.push(w+': must be an object'); return; }
+      if (!s.label || typeof s.label!=='string') problems.push(w+': missing label');
+      Object.keys(s.profile||{}).forEach(function(k){
+        if (!numeric[k]) problems.push(w+'.profile: "'+k+'" is not a known lab component id');
+        else if (typeof s.profile[k]!=='number' || !isFinite(s.profile[k])) problems.push(w+'.profile.'+k+': value must be a number');
+      });
+      Object.keys(s.textProfile||{}).forEach(function(k){
+        if (!textPanels[k]) problems.push(w+'.textProfile: "'+k+'" is not a text-result panel id');
+        else if (typeof s.textProfile[k]!=='string') problems.push(w+'.textProfile.'+k+': value must be text');
+      });
+      Object.keys(s.imaging||{}).forEach(function(k){
+        if (!IMAGING_TYPES[k]){ problems.push(w+'.imaging: unknown study id "'+k+'"'); return; }
+        const im = s.imaging[k] || {};
+        (im.images||[]).forEach(function(id){
+          if (!(window.IMAGING_LIBRARY && window.IMAGING_LIBRARY[id])) problems.push(w+'.imaging.'+k+': image "'+id+'" is not in imaging-library.js');
+        });
+        if (im.tracing && im.tracing.pattern && E && !ekgIds[im.tracing.pattern]) problems.push(w+'.imaging.'+k+': unknown EKG pattern "'+im.tracing.pattern+'"');
+      });
     });
     return problems;
   }
@@ -6536,9 +6636,13 @@ window.EKGEngine = {
       '<div class="card"><h3>Case Stages</h3>'+
         '<div class="stage-strip">'+chipsHtml+'<button class="stage-chip stage-add" id="addStageBtn" type="button">+ Add Stage</button></div>'+
         '<div class="field" style="margin-top:12px;max-width:360px;"><label>Stage Name</label><input type="text" id="stageLabelInput" value="'+escapeHtml(editingStage.label)+'"></div>'+
+        (editingStage.cue ? '<div class="field" style="max-width:640px;"><label>Facilitator cue (from the case file)</label>'+
+          '<div style="font-size:12.5px;line-height:1.55;color:var(--ink);background:var(--panel-alt);border:1px solid var(--border);border-radius:7px;padding:8px 11px;">'+nl2br(editingStage.cue)+'</div></div>' : '')+
         '<div>'+(editingStage.id!==entry.activeStageId
           ? '<button class="btn-primary" id="setActiveStageBtn" type="button">Set as Active for Students</button>'
           : '<span class="chip ok">Currently active for students</span>')+
+          (Array.isArray(p.caseStages) && p.caseStages.length
+            ? ' <button class="btn-secondary" id="restoreSeedStagesBtn" type="button" style="margin-left:8px;">Restore stages from case file</button>' : '')+
         '</div>'+
       '</div>'+
       '<div class="card"><h3>Intended Values \u2014 '+escapeHtml(editingStage.label)+'</h3>'+
@@ -6577,6 +6681,17 @@ window.EKGEngine = {
       saveStoredState();
       renderFacilitatorPanel(p);
     });
+    const restoreBtn = document.getElementById('restoreSeedStagesBtn');
+    if (restoreBtn){
+      restoreBtn.addEventListener('click', function(){
+        const ok = window.confirm('Replace this patient’s stages with the ones defined in the case file? Any stages or values you added or changed here will be lost. Results already shown to students are not changed.');
+        if (!ok) return;
+        STATE.labOverrides[p.id] = buildSeededLabEntry(p, null);
+        facilitatorEditingStageId = null;
+        saveStoredState();
+        renderFacilitatorPanel(p);
+      });
+    }
     const setActiveBtn = document.getElementById('setActiveStageBtn');
     if (setActiveBtn){
       setActiveBtn.addEventListener('click', function(){
