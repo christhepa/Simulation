@@ -1,3 +1,691 @@
+/* =========================================================================
+   12-LEAD EKG ENGINE (built into app.js — no separate file to load)
+   -------------------------------------------------------------------------
+   The cardiac-vector model, morphology bank and artifact code below are
+   copied verbatim from 12-Lead-Trainer.html (the section between
+   "CONSTANTS" and "12-LEAD VIEW"). If you improve a pattern there, copy the
+   same section into this block of app.js so both tools stay in step.
+
+   Added for EMR-Sim:
+     • a few extra patterns the EMR cases need (1st-degree AV block,
+       Wenckebach, sinus brady/tachy, anterior T inversion, etc.)
+     • a static renderer that draws a printed-style 12-lead (3 x 4 + lead II
+       rhythm strip, 25 mm/s, 10 mm/mV) to an image
+     • a tiny API on window.EKGEngine used by the EMR code further down
+
+   A tracing is fully described by {pattern, rate, seed}: the same three
+   values always redraw the same EKG, so nothing but those numbers is ever
+   saved in the browser.
+   ========================================================================= */
+(function(){
+'use strict';
+/* =====================================================================
+   CONSTANTS — paper geometry (all drawing is done in millimetres)
+   ===================================================================== */
+const DT = 0.001;              // sample interval (s)
+const MM_PER_S = 25;           // paper speed
+const MM_PER_MV = 10;          // gain
+const PAGE_S = 10;             // one 12-lead page = 10 s
+const COL_S = 2.5;             // each column of the 3 x 4 layout
+const LEFT_MM = 10;            // left margin holding the 1 mV calibration pulse
+const PAGE_MM = PAGE_S*MM_PER_S;   // 250 mm
+const W_MM = LEFT_MM + PAGE_MM;    // 260 mm
+const H_MM = 150;
+const ROW_BASE = [25, 61, 97, 133];  // isoelectric line of each row (mm from top)
+const ROW_H = 36;
+const LIVE_S = 120;            // length of generated live sequence (s) — a multiple of PAGE_S
+const LAYOUT = [['I','aVR','V1','V4'],['II','aVL','V2','V5'],['III','aVF','V3','V6']];
+const RHY_LEAD = 'II';
+const LEADS = ['I','II','III','aVR','aVL','aVF','V1','V2','V3','V4','V5','V6'];
+
+/* =====================================================================
+   RANDOM + NOISE
+   ===================================================================== */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function makeRng(seed){
+  const f = mulberry32(seed>>>0);
+  return { next:f, u:(a,b)=>a+(b-a)*f(), i:(a,b)=>Math.floor(a+(b-a+1)*f()), pick:arr=>arr[Math.floor(f()*arr.length)], chance:p=>f()<p };
+}
+function newSeed(){return Math.floor(Math.random()*2147483647)+1;}
+function makeNoise(rng, spacing, t0, t1){
+  const n = Math.ceil((t1-t0)/spacing)+3, v = new Float32Array(n);
+  for(let i=0;i<n;i++) v[i]=rng.u(-1,1);
+  return t=>{
+    const x=(t-t0)/spacing; let i=Math.floor(x);
+    if(i<0) i=0; if(i>n-2) i=n-2;
+    const f=x-i, w=(1-Math.cos(Math.PI*f))/2;
+    return v[i]*(1-w)+v[i+1]*w;
+  };
+}
+
+/* =====================================================================
+   CARDIAC VECTOR MODEL
+   The heart is modelled as a moving dipole (x = left, y = inferior,
+   z = anterior, in mV). Every wave is a sum of Gaussian vector components.
+   Limb leads follow Einthoven/Goldberger exactly (I + III = II, etc.);
+   precordial leads are projections onto chest-lead vectors with
+   proximity gain, plus optional local (non-dipolar) terms for
+   regional findings such as Brugada or Wellens.
+   ===================================================================== */
+const vs=(v,k)=>[v[0]*k,v[1]*k,v[2]*k];
+const va=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]];
+const vn=v=>{ const m=Math.hypot(v[0],v[1],v[2])||1; return vs(v,1/m); };
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const PREC = {
+  V1:{v:[-0.45,0.05,0.89], g:1.3}, V2:{v:[-0.09,0.05,1.0], g:2.0}, V3:{v:[0.26,0.1,0.96], g:2.1},
+  V4:{v:[0.5,0.2,0.84], g:2.0},    V5:{v:[0.85,0.2,0.5], g:1.6},   V6:{v:[1.0,0.2,0.05], g:1.2}
+};
+function projLead(L, v){
+  const I=v[0], II=0.5*v[0]+0.866*v[1], III=II-I;
+  switch(L){
+    case 'I': return I; case 'II': return II; case 'III': return III;
+    case 'aVR': return -(I+II)/2; case 'aVL': return (I-III)/2; case 'aVF': return (II+III)/2;
+    default: return PREC[L].g*dot(PREC[L].v, v);
+  }
+}
+
+class Ecg{
+  constructor(rng, t0, t1){
+    this.rng=rng; this.t0=t0; this.t1=t1;
+    this.g=[]; this.pl=[]; this.loc=[]; this.beats=[]; this.ans={}; this.hl=null;
+    this.swap=false; this.caption=''; this.art={}; this.looseEl=null; this.sp=null;
+  }
+  g3(c,s,v,k){ if(k===0) return; this.g.push({c, s, v:(k==null?v:vs(v,k))}); }
+  p3(on,off,r1,r2,v,k){ this.pl.push({on, off, r1, r2, v:(k==null?v:vs(v,k))}); }
+  lg(lead,c,s,a){ if(a) this.loc.push({lead, c, s, a}); }
+  lp(lead,on,off,r1,r2,a){ if(a) this.loc.push({lead, on, off, r1, r2, a, p:1}); }
+  // One P-QRS-T complex. tOn = QRS onset.
+  beat(tOn, sp, o){
+    const odd = (o.i%2===1), qk = (sp.alt && odd) ? sp.alt : 1;
+    const pOn = tOn - sp.pr;
+    if(sp.p) for(const c of sp.p) this.g3(pOn+c[0], c[1], c[2]);
+    if(sp.prseg) this.p3(pOn+0.085, tOn+0.004, 0.008, 0.004, sp.prseg);
+    for(const c of sp.qrs) this.g3(tOn+c[0], c[1], (sp.altV && odd) ? va(c[2], sp.altV) : c[2], qk);
+    const J = tOn+sp.qd, QT = sp.qtc*Math.sqrt(o.rr), tEnd = tOn+QT, T = sp.t, pk = tEnd-2.4*T.s;
+    if(T.v){ this.g3(pk, T.s, T.v); if(!T.sym) this.g3(pk-1.2*T.s, T.s*1.1, T.v, 0.3); }
+    if(T.v2) this.g3(pk+T.d2, T.s2, T.v2);
+    if(sp.st){ const s=sp.st; this.p3(J+(s.dj||0), pk+(s.de||0), s.r1||0.008, s.r2||0.035, s.v); }
+    if(sp.u) this.g3(tEnd+0.075, 0.042, sp.u);
+    if(sp.jw) this.g3(J+0.008, 0.012, sp.jw);
+    if(sp.local) sp.local(this, {tOn, J, pk, tEnd, pOn, T, rr:o.rr, i:o.i});
+    const b = {t:tOn+0.04, on:tOn, off:J, pOn:sp.p?pOn:null, pk, tEnd, qt:QT, rr:o.rr};
+    this.beats.push(b); return b;
+  }
+}
+
+function render(E, D){
+  const n=Math.round(D/DT)+1, X=new Float32Array(n), Y=new Float32Array(n), Z=new Float32Array(n);
+  for(const e of E.g){
+    const lo=e.c-4*e.s, hi=e.c+4*e.s; if(hi<0||lo>D) continue;
+    const i0=Math.max(0,Math.ceil(lo/DT)), i1=Math.min(n-1,Math.floor(hi/DT)), inv=1/(2*e.s*e.s), v=e.v;
+    for(let i=i0;i<=i1;i++){ const x=i*DT-e.c, w=Math.exp(-x*x*inv); X[i]+=v[0]*w; Y[i]+=v[1]*w; Z[i]+=v[2]*w; }
+  }
+  const platW=(e,t)=>1/(1+Math.exp(-(t-e.on)/e.r1))/(1+Math.exp((t-e.off)/e.r2));
+  for(const e of E.pl){
+    const lo=e.on-7*e.r1, hi=e.off+7*e.r2; if(hi<0||lo>D) continue;
+    const i0=Math.max(0,Math.ceil(lo/DT)), i1=Math.min(n-1,Math.floor(hi/DT)), v=e.v;
+    for(let i=i0;i<=i1;i++){ const w=platW(e,i*DT); X[i]+=v[0]*w; Y[i]+=v[1]*w; Z[i]+=v[2]*w; }
+  }
+  const L={};
+  L.I=X; const II=new Float32Array(n); for(let i=0;i<n;i++) II[i]=0.5*X[i]+0.866*Y[i]; L.II=II;
+  const III=new Float32Array(n), aVR=new Float32Array(n), aVL=new Float32Array(n), aVF=new Float32Array(n);
+  for(let i=0;i<n;i++){ III[i]=II[i]-X[i]; aVR[i]=-(X[i]+II[i])/2; aVL[i]=(X[i]-III[i])/2; aVF[i]=(II[i]+III[i])/2; }
+  L.III=III; L.aVR=aVR; L.aVL=aVL; L.aVF=aVF;
+  for(const k of ['V1','V2','V3','V4','V5','V6']){
+    const a=new Float32Array(n), pv=PREC[k].v, g=PREC[k].g;
+    for(let i=0;i<n;i++) a[i]=g*(pv[0]*X[i]+pv[1]*Y[i]+pv[2]*Z[i]);
+    L[k]=a;
+  }
+  for(const e of E.loc){
+    const a=L[e.lead];
+    if(e.p){ const lo=e.on-7*e.r1, hi=e.off+7*e.r2; if(hi<0||lo>D) continue;
+      const i0=Math.max(0,Math.ceil(lo/DT)), i1=Math.min(n-1,Math.floor(hi/DT));
+      for(let i=i0;i<=i1;i++) a[i]+=e.a*platW(e,i*DT);
+    } else { const lo=e.c-4*e.s, hi=e.c+4*e.s; if(hi<0||lo>D) continue;
+      const i0=Math.max(0,Math.ceil(lo/DT)), i1=Math.min(n-1,Math.floor(hi/DT)), inv=1/(2*e.s*e.s);
+      for(let i=i0;i<=i1;i++){ const x=i*DT-e.c; a[i]+=e.a*Math.exp(-x*x*inv); }
+    }
+  }
+  if(E.swap){ // LA/RA electrodes reversed
+    const I=L.I.map(x=>-x), II2=L.III, III2=L.II, aVR2=L.aVL, aVL2=L.aVR;
+    L.I=I; L.II=II2; L.III=III2; L.aVR=aVR2; L.aVL=aVL2;
+  }
+  // Electrode-level artifact: each electrode carries its own noise; leads are re-derived from electrodes,
+  // so (for example) a loose LL electrode disturbs II, III and aVF but leaves lead I clean.
+  const els=Object.keys(E.art);
+  if(els.length){
+    const ev={};
+    for(const el of els){ const fs=E.art[el], a=new Float32Array(n); for(let i=0;i<n;i++){ const t=i*DT; let s=0; for(const f of fs) s+=f(t); a[i]=s; } ev[el]=a; }
+    const Z0=new Float32Array(0), R=ev.RA||null, Lf=ev.LA||null, F=ev.LL||null;
+    for(let i=0;i<n;i++){
+      const r=R?R[i]:0, l=Lf?Lf[i]:0, f=F?F[i]:0, wct=(r+l+f)/3;
+      L.I[i]+=l-r; L.II[i]+=f-r; L.III[i]+=f-l; L.aVR[i]+=r-(l+f)/2; L.aVL[i]+=l-(r+f)/2; L.aVF[i]+=f-(r+l)/2;
+      for(const k of ['V1','V2','V3','V4','V5','V6']) L[k][i]+=(ev[k]?ev[k][i]:0)-wct;
+    }
+  }
+  return L;
+}
+
+/* =====================================================================
+   MORPHOLOGY BUILDING BLOCKS
+   ===================================================================== */
+// Normal adult QRS/P/T spec. o: overrides (ax range, A amplitude, qd duration, zb posterior bias, sep, term, tA, pa)
+function baseSpec(r, o={}){
+  const ax = o.axis!=null ? o.axis : r.u(o.ax?o.ax[0]:5, o.ax?o.ax[1]:75);
+  const A = o.A || r.u(0.95,1.3), a = ax*Math.PI/180;
+  const qd = o.qd || r.u(0.08,0.098), k = qd/0.09;
+  const cx=Math.cos(a), cy=Math.sin(a), zb = (o.zb!=null) ? o.zb : r.u(0.6,0.85);
+  const m1=[0.8*A*cx, 0.8*A*cy, 0.2*A], m2=[0.6*A*cx, 0.6*A*cy, -zb*A];
+  const sep = o.sep || [-0.16*r.u(0.7,1.2), 0.05, 0.22*r.u(0.7,1.2)];
+  const term = o.term || vs([-0.12*A,-0.16*A,-0.18*A], r.u(0.5,1.1));
+  const pa = (o.pa||1)*r.u(0.8,1.2);
+  return {
+    ax, A, qd, k, dir:vn([cx,cy,-0.45]),
+    pr: o.pr || r.u(0.13,0.18), qtc: o.qtc || r.u(0.38,0.43),
+    qrs:[[0.012*k,0.006*k,sep],[0.034*k,0.0095*k,m1],[0.05*k,0.0095*k,m2],[0.07*k,0.008*k,term]],
+    p:[[0.03,0.016,vs([0.04,0.10,0.05],pa)],[0.058,0.017,vs([0.08,0.06,-0.02],pa)]],
+    t:{v:vs([0.32*r.u(0.85,1.15),0.24*r.u(0.85,1.15),0.17*r.u(0.8,1.2)], (o.tA||1)*r.u(0.85,1.15)), s:r.u(0.036,0.043)}
+  };
+}
+function sinus(E, rate, sp){
+  E.sp=sp; const r=E.rng, RR=60/rate; let t=E.t0+r.u(0,RR), i=0;
+  while(t<E.t1){ const rr=RR*(1+r.u(-0.015,0.015)); E.beat(t, sp, {rr, i}); t+=rr; i++; }
+}
+const LAE_P = (r,pa)=>[[0.03,0.016,vs([0.04,0.10,0.05],pa)],[0.078,0.021,vs([0.12,0.08,-0.08],pa)]];
+const RAE_P = (r,pa)=>[[0.035,0.0145,vs([0.05,0.24,0.12],pa)],[0.06,0.016,vs([0.07,0.05,-0.02],pa)]];
+// ST-elevation infarction: injury vector stv, hyperacute T in the same direction, optional Q waves
+function stemi(E, rt, stv, o={}){
+  const r=E.rng, sp=baseSpec(r, o.base||{});
+  sp.st={v:stv, r1:0.006, r2:0.035};
+  sp.t.v=va(sp.t.v, vs(stv, o.tk!=null?o.tk:r.u(0.9,1.4)));
+  if(o.mod) o.mod(sp, r);
+  sinus(E, rt, sp);
+}
+// Local T-wave changes in chosen precordial leads: depth (mV) below the baseline, relative to the normal T
+function localT(map, depth, o={}){
+  return (E,b)=>{ for(const L in map){ const k=map[L], base=projLead(L, b.T.v);
+    if(o.biphasic){ E.lg(L, b.pk+0.035, 0.035, -(base*0.55+depth*k)); }
+    else { E.lg(L, b.pk-1.2*b.T.s, b.T.s*1.1, -0.3*base); E.lg(L, b.pk, b.T.s*(o.sw||1), -(base+depth*k)); } } };
+}
+
+/* =====================================================================
+   12-LEAD BANK
+   ans: accepted systematic answers for chamber / ST-T / location.
+   Rate, axis, PR, QRS and QTc are computed from the generated tracing.
+   ===================================================================== */
+const N_ANS = {chamb:['none'], stt:['none'], loc:['none']};
+const RH_LIST = [
+/* ---------- NORMAL & TECHNICAL ---------- */
+{id:'normal', g:'Normal & Technical', name:'Normal 12-lead EKG', rate:[55,98],
+ gen:(E,rt)=>sinus(E,rt,baseSpec(E.rng)),
+ ans:N_ANS,
+ crit:{axis:'Normal (−30° to +90°)',int:'PR 120–200 ms · QRS < 110 ms · QTc ≤ 450 (men) / 460 (women) ms',p:'Upright in I, II, aVF; inverted in aVR',qrs:'Small septal q in I, aVL, V5–V6; R waves grow V1→V6 with transition at V3–V4',st:'Isoelectric',t:'Upright in I, II, V3–V6; inverted in aVR (V1 may be inverted)',leads:'—',key:'Know normal cold — every abnormal pattern is a departure from it'}},
+{id:'erepol', g:'Normal & Technical', name:'Benign early repolarization', rate:[50,85],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{tA:r.u(1.25,1.5)}); sp.st={v:vs([0.28,0.3,0.32],r.u(0.22,0.32)), r1:0.016, r2:0.04};
+   const nA=r.u(0.07,0.13); sp.local=(E,b)=>{ for(const [L,k] of [['V2',0.6],['V3',1],['V4',1],['V5',0.8],['V6',0.4]]) E.lg(L,b.J+0.004,0.0075,nA*k); };
+   sinus(E,rt,sp); E.caption='J-point notch with concave ST elevation, no reciprocal depression'; },
+ ans:{chamb:['none'],stt:['jwave','diffuse'],loc:['none','diffuse']},
+ hl:[{leads:['V2','V3','V4','V5'],kind:'up',txt:'J notch / ST↑'}],
+ crit:{axis:'Normal',int:'Normal; QTc normal',p:'Normal; no PR depression',qrs:'Notched or slurred J point (“fishhook”), most often V2–V5',st:'Concave (“smiley”) elevation, usually < 2 mm, most prominent V2–V5',t:'Tall, broad, concordant',leads:'V2–V5 (± II, III, aVF)',key:'Young, asymptomatic, stable over time; no reciprocal ST depression (except aVR)'}},
+{id:'lareversal', g:'Normal & Technical', name:'Limb lead reversal (LA/RA)', rate:[55,95],
+ gen:(E,rt)=>{ sinus(E,rt,baseSpec(E.rng)); E.swap=true; E.caption='Lead I is upside-down: P, QRS and T all negative'; },
+ ans:N_ANS,
+ hl:[{leads:['I'],kind:'note',txt:'all inverted'},{leads:['aVR'],kind:'note',txt:'upright'}],
+ crit:{axis:'Appears rightward or extreme — an artifact of the reversal',int:'Normal',p:'Inverted P wave in lead I; upright P in aVR',qrs:'Lead I globally negative; II ↔ III and aVR ↔ aVL exchanged',st:'Normal',t:'Inverted in lead I',leads:'I, II, III, aVR, aVL (aVF unchanged)',key:'Global negativity in lead I with NORMAL precordial R-wave progression (unlike dextrocardia) — repeat the EKG'}},
+
+/* ---------- CONDUCTION ---------- */
+{id:'rbbb', g:'Conduction', name:'Right bundle branch block', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{qd:0.08, zb:r.u(0.35,0.5)}), qd=r.u(0.125,0.15);
+   sp.qrs.push([qd-0.046,0.023,vs([-0.45,0.05,0.6],r.u(0.8,1.1))]); sp.qd=qd;
+   sp.local=localT({V1:1,V2:0.8,V3:0.35}, r.u(0.12,0.22)); sinus(E,rt,sp); E.caption='Terminal R′ in V1 and broad S in I and V6'; },
+ ans:{chamb:['none'],stt:['secondary','none'],loc:['none']},
+ hl:[{leads:['V1','V2'],kind:'note',txt:'rsR′'},{leads:['I','V6'],kind:'note',txt:'wide S'}],
+ crit:{axis:'Usually normal',int:'QRS ≥ 120 ms',p:'Normal',qrs:'rsR′ (“M”) in V1–V2; wide, slurred S wave in I, aVL, V5–V6',st:'Mild depression V1–V3 (secondary)',t:'Inverted V1–V3 (discordant to the R′)',leads:'V1–V2; I, V6',key:'Late rightward–anterior forces: R′ in V1, wide S in the lateral leads'}},
+{id:'lbbb', g:'Conduction', name:'Left bundle branch block', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng, ax=r.u(-25,40), A=r.u(1.2,1.45), a=ax*Math.PI/180, qd=r.u(0.14,0.17), k=qd/0.15;
+   const dir=[Math.cos(a),Math.sin(a),-0.72], m=vs(dir,A), un=vn(dir), sp=baseSpec(r,{axis:ax, qtc:r.u(0.42,0.45)});
+   sp.qd=qd; sp.qrs=[[0.022*k,0.012*k,[0.25,0.05,-0.15]],[0.058*k,0.02*k,vs(m,0.75)],[0.105*k,0.02*k,vs(m,0.8)]];
+   sp.st={v:vs(un,-r.u(0.1,0.15)), r1:0.01, r2:0.04}; sp.t={v:vs(un,-r.u(0.3,0.4)), s:0.05};
+   sinus(E,rt,sp); E.caption='Broad notched R in I/V6 with no septal q; deep QS in V1'; },
+ ans:{chamb:['none'],stt:['secondary'],loc:['none']},
+ hl:[{leads:['V1','V2'],kind:'note',txt:'deep QS'},{leads:['I','aVL','V6'],kind:'note',txt:'broad R'}],
+ crit:{axis:'Normal or left',int:'QRS ≥ 120 ms',p:'Normal',qrs:'Broad, notched/slurred R in I, aVL, V5–V6 with NO septal q; deep QS or rS in V1–V3',st:'Discordant: elevated V1–V3, depressed I, aVL, V5–V6',t:'Discordant to the main QRS deflection',leads:'V1–V3; I, aVL, V5–V6',key:'Appropriate discordance is expected — concordant ST changes suggest infarction (Sgarbossa)'}},
+{id:'lafb', g:'Conduction', name:'Left anterior fascicular block', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng; sinus(E,rt,baseSpec(r,{ax:[-75,-50], sep:[-0.06*r.u(0.8,1.2),0.24*r.u(0.8,1.2),0.15], qd:r.u(0.088,0.105)})); E.caption='qR in I/aVL, rS in II/III/aVF, axis beyond −45°'; },
+ ans:N_ANS,
+ hl:[{leads:['I','aVL'],kind:'note',txt:'qR'},{leads:['II','III','aVF'],kind:'note',txt:'rS'}],
+ crit:{axis:'Left axis deviation, −45° to −90°',int:'QRS < 120 ms',p:'Normal',qrs:'qR in I and aVL; rS in II, III, aVF',st:'Normal',t:'Normal',leads:'I, aVL; II, III, aVF',key:'Marked left axis with qR in aVL — the most common cause of LAD'}},
+{id:'lpfb', g:'Conduction', name:'Left posterior fascicular block', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng; sinus(E,rt,baseSpec(r,{ax:[108,135], sep:[0.22*r.u(0.8,1.2),-0.24*r.u(0.8,1.2),0.12], qd:r.u(0.088,0.105)})); E.caption='rS in I, qR in III/aVF, axis beyond +100°'; },
+ ans:N_ANS,
+ hl:[{leads:['I','aVL'],kind:'note',txt:'rS'},{leads:['III','aVF'],kind:'note',txt:'qR'}],
+ crit:{axis:'Right axis deviation, +100° to +180°',int:'QRS < 120 ms',p:'Normal',qrs:'rS in I and aVL; qR in III and aVF',st:'Normal',t:'Normal',leads:'I, aVL; III, aVF',key:'Diagnosis of exclusion — rule out RVH, lateral MI, PE, and limb-lead reversal first'}},
+{id:'bifasc', g:'Conduction', name:'Bifascicular block (RBBB + LAFB)', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{ax:[-78,-58], sep:[-0.06,0.24,0.15], qd:0.08, A:r.u(1.15,1.4), zb:r.u(0.35,0.5)}), qd=r.u(0.125,0.15);
+   sp.qrs.push([qd-0.046,0.023,vs([-0.28,-0.12,0.62],r.u(0.85,1.1))]); sp.qd=qd;
+   sp.local=localT({V1:1,V2:0.8,V3:0.35}, r.u(0.12,0.2)); sinus(E,rt,sp); E.caption='RBBB pattern in V1 plus left axis deviation'; },
+ ans:{chamb:['none'],stt:['secondary','none'],loc:['none']},
+ hl:[{leads:['V1'],kind:'note',txt:'rsR′'},{leads:['II','III','aVF'],kind:'note',txt:'rS (LAD)'}],
+ crit:{axis:'Left axis deviation (−45° to −90°)',int:'QRS ≥ 120 ms',p:'Normal',qrs:'RBBB morphology (rsR′ V1, wide S I/V6) plus rS in II, III, aVF',st:'Secondary changes V1–V3',t:'Inverted V1–V3',leads:'V1; II, III, aVF',key:'Two of three fascicles blocked — add a long PR and it becomes “trifascicular”'}},
+{id:'wpw', g:'Conduction', name:'Wolff-Parkinson-White pattern', rate:[60,95],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{pr:r.u(0.085,0.11)}), ca=Math.cos(sp.ax*Math.PI/180), sa=Math.sin(sp.ax*Math.PI/180), pd=vn([0.75*ca+0.2,0.75*sa,0.4]), dA=r.u(0.3,0.42), sh=0.03;
+   sp.qrs=[[0.016,0.013,vs(pd,dA*0.5)],[0.034,0.015,vs(pd,dA)],[0.05,0.012,vs(pd,dA*0.6)]].concat(sp.qrs.slice(1).map(c=>[c[0]+sh,c[1],c[2]]));
+   sp.qd=0.09*sp.k*0.97+sh; sp.t.v=va(sp.t.v, vs(pd,-r.u(0.15,0.25)));
+   sinus(E,rt,sp); E.caption='Short PR with a slurred delta-wave upstroke'; },
+ ans:{chamb:['none'],stt:['secondary','none'],loc:['none']},
+ hl:[{leads:['II','V4','V5'],kind:'note',txt:'delta wave'}],
+ crit:{axis:'Variable (depends on pathway)',int:'PR < 120 ms · QRS ≥ 110–120 ms',p:'Normal',qrs:'Slurred initial upstroke (delta wave) widening the QRS',st:'Secondary, discordant to the delta wave',t:'Often discordant',leads:'Global — best seen where the delta wave is upright',key:'Short PR + delta wave = pre-excitation via an accessory pathway'}},
+
+/* ---------- CHAMBER ENLARGEMENT ---------- */
+{id:'lvh', g:'Chamber Enlargement', name:'Left ventricular hypertrophy with strain', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{A:r.u(1.5,1.8), ax:[-10,55], zb:r.u(0.82,0.95), qd:r.u(0.092,0.108)});
+   const un=vn([Math.cos(sp.ax*Math.PI/180), Math.sin(sp.ax*Math.PI/180), -0.35]);
+   sp.st={v:vs(un,-r.u(0.08,0.12)), r1:0.015, r2:0.05}; sp.t={v:vs(un,-r.u(0.22,0.3)), s:0.05};
+   if(r.chance(0.5)) sp.p=LAE_P(r,r.u(0.9,1.1)); sinus(E,rt,sp); E.caption='Very tall voltages with lateral ST depression / asymmetric T inversion'; },
+ ans:{chamb:['lvh'],stt:['secondary','depression'],loc:['none','lateral']},
+ hl:[{leads:['V1','V2'],kind:'note',txt:'deep S'},{leads:['V5','V6','aVL'],kind:'down',txt:'tall R + strain'}],
+ crit:{axis:'Normal or left',int:'QRS may be mildly prolonged (< 120 ms)',p:'Often left atrial enlargement',qrs:'Sokolow-Lyon: S V1 + R V5 or V6 ≥ 35 mm; or R aVL ≥ 11 mm; Cornell: R aVL + S V3 > 28 mm (men) / 20 mm (women)',st:'Downsloping depression in I, aVL, V5–V6 (strain)',t:'Asymmetric inversion in lateral leads',leads:'V1–V2 (deep S); I, aVL, V5–V6 (tall R + strain)',key:'High voltage alone is common in young/thin patients — strain pattern adds specificity'}},
+{id:'rvh', g:'Chamber Enlargement', name:'Right ventricular hypertrophy', rate:[60,100],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{ax:[100,140], zb:-r.u(0.35,0.55), A:r.u(1.1,1.35), qd:r.u(0.085,0.1)});
+   sp.local=(E,b)=>{ for(const [L,k] of [['V1',1],['V2',0.9],['V3',0.45]]){ E.lg(L,b.pk,b.T.s,-(projLead(L,b.T.v)+0.2*k)); E.lp(L,b.J,b.pk-0.04,0.01,0.03,-0.07*k); } };
+   if(r.chance(0.6)) sp.p=RAE_P(r,r.u(0.9,1.1)); sinus(E,rt,sp); E.caption='Dominant R wave in V1 with right axis deviation'; },
+ ans:{chamb:['rvh'],stt:['secondary','twi','depression'],loc:['none','anterior']},
+ hl:[{leads:['V1','V2'],kind:'note',txt:'tall R + strain'},{leads:['V5','V6','I'],kind:'note',txt:'deep S'}],
+ crit:{axis:'Right axis deviation (> +90°)',int:'Normal',p:'Often right atrial enlargement',qrs:'R > S in V1 (R ≥ 7 mm); deep S in V5–V6; rS in I',st:'Depression V1–V3 (RV strain)',t:'Inverted V1–V3',leads:'V1–V3; I, V5–V6',key:'RAD + dominant R in V1 — consider pulmonary hypertension, chronic lung disease, congenital disease'}},
+{id:'lae', g:'Chamber Enlargement', name:'Left atrial enlargement', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r); sp.p=LAE_P(r,r.u(0.95,1.15)); sinus(E,rt,sp); E.caption='Broad notched P in II; deep, wide terminal negative P in V1'; },
+ ans:{chamb:['lae'],stt:['none'],loc:['none']},
+ hl:[{leads:['II'],kind:'note',txt:'P mitrale'},{leads:['V1'],kind:'note',txt:'neg. terminal P'}],
+ crit:{axis:'Normal',int:'P-wave duration ≥ 120 ms',p:'Notched “M-shaped” P in II (P mitrale); terminal negative P in V1 ≥ 1 mm deep and ≥ 40 ms wide',qrs:'Normal',st:'Normal',t:'Normal',leads:'II; V1',key:'Look at the P wave in II and V1 on every EKG'}},
+{id:'rae', g:'Chamber Enlargement', name:'Right atrial enlargement', rate:[60,100],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{ax:[55,85]}); sp.p=RAE_P(r,r.u(1.0,1.2)); sinus(E,rt,sp); E.caption='Tall, peaked P waves in II, III and aVF'; },
+ ans:{chamb:['rae'],stt:['none'],loc:['none']},
+ hl:[{leads:['II','III','aVF'],kind:'note',txt:'P > 2.5 mm'},{leads:['V1'],kind:'note',txt:'tall initial P'}],
+ crit:{axis:'Normal to rightward',int:'P duration normal',p:'P ≥ 2.5 mm tall in II, III, aVF (P pulmonale); initial P in V1 > 1.5 mm',qrs:'Normal',st:'Normal',t:'Normal',leads:'II, III, aVF; V1',key:'Height, not width, defines right atrial enlargement'}},
+
+/* ---------- ISCHEMIA & INFARCTION ---------- */
+{id:'antstemi', g:'Ischemia & Infarction', name:'Anterior STEMI (LAD)', rate:[65,110],
+ gen:(E,rt)=>{ const r=E.rng, a=r.u(0.26,0.38); stemi(E,rt,vs([-0.15,-0.6,1],0.5*a),{mod:(sp,r)=>{ if(r.chance(0.5)){ sp.qrs[0][2]=[-0.05,0.02,-0.12]; E.caption='ST elevation V1–V4 with developing Q waves'; } }}); if(!E.caption) E.caption='Convex ST elevation in V1–V4'; },
+ ans:{chamb:['none'],stt:['regional'],loc:['anterior']},
+ hl:[{leads:['V1','V2','V3','V4'],kind:'up',txt:'ST↑'},{leads:['III','aVF'],kind:'down',txt:'recip.'}],
+ crit:{axis:'Normal',int:'Normal',p:'Normal',qrs:'Loss of R waves / Q waves V1–V3 may develop',st:'Elevation ≥ 2 mm (men ≥ 40 y: ≥ 2 mm; women ≥ 1.5 mm) in V2–V3, ≥ 1 mm in other contiguous leads',t:'Hyperacute, broad, then inverting',leads:'V1–V4 (septal V1–V2, anterior V3–V4)',key:'Left anterior descending occlusion — activate the cath lab'}},
+{id:'antlat', g:'Ischemia & Infarction', name:'Anterolateral STEMI', rate:[65,110],
+ gen:(E,rt)=>{ const r=E.rng, a=r.u(0.26,0.36); stemi(E,rt,vs([0.7,-0.35,0.75],0.5*a)); E.caption='ST elevation across V2–V6, I and aVL'; },
+ ans:{chamb:['none'],stt:['regional'],loc:['antlat']},
+ hl:[{leads:['V2','V3','V4','V5','V6','I','aVL'],kind:'up',txt:'ST↑'},{leads:['III','aVF'],kind:'down',txt:'recip.'}],
+ crit:{axis:'Normal',int:'Normal',p:'Normal',qrs:'Q waves may develop',st:'Elevation V2–V6, I, aVL',t:'Hyperacute',leads:'V1–V6, I, aVL; reciprocal III, aVF',key:'Proximal LAD (or left main) — a large territory at risk'}},
+{id:'latstemi', g:'Ischemia & Infarction', name:'Lateral STEMI', rate:[60,105],
+ gen:(E,rt)=>{ const r=E.rng, a=r.u(0.14,0.2); stemi(E,rt,vs([0.9,-0.5,-0.05],a),{tk:r.u(0.7,1.0)}); E.caption='ST elevation I, aVL, V5–V6 with reciprocal depression in III'; },
+ ans:{chamb:['none'],stt:['regional'],loc:['lateral']},
+ hl:[{leads:['I','aVL','V5','V6'],kind:'up',txt:'ST↑'},{leads:['III','aVF','V1'],kind:'down',txt:'recip.'}],
+ crit:{axis:'Normal',int:'Normal',p:'Normal',qrs:'Q waves may develop in I, aVL',st:'Elevation I, aVL, V5–V6; reciprocal depression III, aVF',t:'Hyperacute',leads:'I, aVL, V5–V6',key:'Circumflex or diagonal — elevation in aVL can be subtle; the reciprocal change in III is often the giveaway'}},
+{id:'infstemi', g:'Ischemia & Infarction', name:'Inferior STEMI', rate:[50,100],
+ gen:(E,rt)=>{ const r=E.rng, a=r.u(0.2,0.3); stemi(E,rt,vs([-0.25,1,-0.15],a),{mod:(sp,r)=>{ if(r.chance(0.4)) sp.qrs[0][2]=[0.06,-0.28,0.06]; }}); E.caption='ST elevation II, III, aVF (III > II) with reciprocal depression in aVL'; },
+ ans:{chamb:['none'],stt:['regional'],loc:['inferior']},
+ hl:[{leads:['II','III','aVF'],kind:'up',txt:'ST↑'},{leads:['I','aVL'],kind:'down',txt:'recip.'}],
+ crit:{axis:'Normal',int:'Normal (watch for AV block)',p:'Normal',qrs:'Q waves may develop II, III, aVF',st:'Elevation II, III, aVF; reciprocal depression aVL (± I)',t:'Hyperacute',leads:'II, III, aVF',key:'ST↑ III > II suggests RCA — get right-sided leads (V4R) to look for RV infarction'}},
+{id:'infpost', g:'Ischemia & Infarction', name:'Inferoposterior STEMI', rate:[50,100],
+ gen:(E,rt)=>{ const r=E.rng, a=r.u(0.2,0.28); stemi(E,rt,vs([-0.2,1,-0.65],a),{mod:(sp,r)=>{ sp.qrs[2][2][2]*=0.35; sp.qrs[1][2][2]+=0.15; sp.t.v[2]+=0.12; }}); E.caption='Inferior ST elevation plus ST depression V1–V3'; },
+ ans:{chamb:['none'],stt:['regional'],loc:['infpost']},
+ hl:[{leads:['II','III','aVF'],kind:'up',txt:'ST↑'},{leads:['V1','V2','V3'],kind:'down',txt:'posterior'},{leads:['aVL'],kind:'down',txt:'recip.'}],
+ crit:{axis:'Normal',int:'Normal',p:'Normal',qrs:'Tall R in V1–V2 (posterior “Q waves” seen in mirror image)',st:'Elevation II, III, aVF; horizontal depression V1–V3',t:'Upright in V1–V3',leads:'II, III, aVF; V1–V3',key:'Anterior ST depression with inferior STEMI = posterior extension — consider posterior leads V7–V9'}},
+{id:'poststemi', g:'Ischemia & Infarction', name:'Isolated posterior STEMI', rate:[60,100],
+ gen:(E,rt)=>{ const r=E.rng, a=r.u(0.5,0.66); stemi(E,rt,vs([0.05,0.06,-1],0.5*a),{tk:0,mod:(sp,r)=>{ sp.qrs[2][2][2]*=0.25; sp.qrs[1][2][2]+=0.28; sp.t.v[2]=0.12; sp.st.r1=0.005; sp.st.r2=0.02; sp.st.de=-0.035; }}); E.caption='Horizontal ST depression V1–V3 with tall R and upright T'; },
+ ans:{chamb:['none'],stt:['regional','depression'],loc:['posterior']},
+ hl:[{leads:['V1','V2','V3'],kind:'down',txt:'ST↓ (mirror)'}],
+ crit:{axis:'Normal',int:'Normal',p:'Normal',qrs:'R/S > 1 in V2; tall, broad R in V1–V2',st:'Horizontal depression V1–V3 (mirror image of posterior elevation)',t:'Upright in V1–V3',leads:'V1–V3 (V7–V9 confirm)',key:'“STEMI-equivalent”: flip the precordial leads upside down to see the elevation'}},
+{id:'wellens', g:'Ischemia & Infarction', name:'Wellens syndrome', rate:[55,90],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r), typeA=r.chance(0.35), d=r.u(0.3,0.5);
+   sp.local=localT({V1:0.35,V2:1,V3:1,V4:0.55}, typeA?d*0.5:d, {biphasic:typeA, sw:1.0});
+   sinus(E,rt,sp); E.caption=typeA?'Biphasic T waves in V2–V3 (type A)':'Deep, symmetric T inversion in V2–V3 (type B)'; E.ans.typ=typeA; },
+ ans:{chamb:['none'],stt:['twi'],loc:['anterior']},
+ hl:[{leads:['V2','V3'],kind:'down',txt:'T wave'}],
+ crit:{axis:'Normal',int:'Normal',p:'Normal',qrs:'Preserved R waves; no Q waves',st:'Isoelectric or < 1 mm elevation',t:'Type A: biphasic (up then down) V2–V3 · Type B: deep, symmetric inversion V2–V3',leads:'V2–V3 (± V1, V4)',key:'Critical proximal LAD stenosis in a pain-free patient — avoid stress testing; needs angiography'}},
+{id:'dewinter', g:'Ischemia & Infarction', name:'de Winter T waves', rate:[60,100],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r), j=r.u(0.16,0.28), tt=r.u(0.45,0.7);
+   sp.st={v:vs([-0.6,-0.45,0],r.u(0.06,0.09)), r1:0.006, r2:0.03, de:-0.06};
+   sp.local=(E,b)=>{ for(const [L,k] of [['V1',0.4],['V2',1],['V3',1],['V4',0.9],['V5',0.6],['V6',0.35]]){ E.lp(L,b.J,b.J+0.03,0.004,0.03,-j*k); E.lg(L,b.pk,b.T.s*0.8,tt*k); } };
+   sinus(E,rt,sp); E.caption='Upsloping J-point depression into tall, symmetric T waves'; },
+ ans:{chamb:['none'],stt:['dewinter'],loc:['anterior']},
+ hl:[{leads:['V2','V3','V4','V5'],kind:'down',txt:'J↓ + tall T'},{leads:['aVR'],kind:'up',txt:'ST↑'}],
+ crit:{axis:'Normal',int:'Normal',p:'Normal',qrs:'Normal',st:'1–3 mm upsloping depression at the J point V1–V6; ~1 mm elevation in aVR',t:'Tall, prominent, symmetric in the precordial leads',leads:'V1–V6; aVR',key:'STEMI-equivalent of acute LAD occlusion — does not evolve into classic ST elevation'}},
+{id:'avrisch', g:'Ischemia & Infarction', name:'Diffuse ischemia with ST elevation in aVR', rate:[85,120],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{tA:0.7}); sp.st={v:vs([-0.75,-0.6,-0.1],r.u(0.16,0.22)), r1:0.008, r2:0.025, de:-0.04}; sinus(E,rt,sp); E.caption='Widespread ST depression with ST elevation in aVR (and V1)'; },
+ ans:{chamb:['none'],stt:['depression'],loc:['avr','diffuse']},
+ hl:[{leads:['aVR','V1'],kind:'up',txt:'ST↑'},{leads:['I','II','V4','V5','V6'],kind:'down',txt:'ST↓'}],
+ crit:{axis:'Normal',int:'Normal',p:'Normal',qrs:'Normal',st:'Depression ≥ 1 mm in ≥ 6 leads (maximal V4–V6, I, II) with elevation in aVR ± V1',t:'Often flattened',leads:'aVR (↑); I, II, V4–V6 (↓)',key:'Subendocardial ischemia — consider left main / three-vessel disease (or severe demand ischemia)'}},
+{id:'oldinf', g:'Ischemia & Infarction', name:'Old inferior MI (pathologic Q waves)', rate:[55,90],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{ax:[-25,25]}); sp.qrs[0]=[0.019*sp.k,0.0105*sp.k,[0.06,-0.42*r.u(0.85,1.15),0.04]]; sp.t.v=[0.33,-0.1*r.u(0.8,1.4),0.2]; sinus(E,rt,sp); E.caption='Wide Q waves in II, III and aVF with inverted T waves'; },
+ ans:{chamb:['none'],stt:['twi','none'],loc:['inferior']},
+ hl:[{leads:['II','III','aVF'],kind:'note',txt:'Q waves'}],
+ crit:{axis:'Normal to leftward',int:'Normal',p:'Normal',qrs:'Pathologic Q ≥ 40 ms or > 25% of the R-wave height in II, III, aVF',st:'Isoelectric',t:'Often inverted in II, III, aVF',leads:'II, III, aVF',key:'Q waves without ST elevation = prior (completed) infarction'}},
+
+/* ---------- ELECTROLYTES & DRUGS ---------- */
+{id:'hyperk', g:'Electrolytes & Drugs', name:'Hyperkalemia', rate:[60,100],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{qd:r.u(0.1,0.118), pa:0.45, pr:r.u(0.18,0.22)}); sp.t={v:vs(vn(sp.t.v),r.u(0.9,1.2)), s:r.u(0.026,0.031), sym:true}; sinus(E,rt,sp); E.caption='Tall, narrow, symmetric “tented” T waves; flattened P waves'; },
+ ans:{chamb:['none'],stt:['peaked'],loc:['none','diffuse']},
+ hl:[{leads:['V2','V3','V4','II'],kind:'note',txt:'peaked T'}],
+ crit:{axis:'Normal',int:'PR may lengthen; QRS widens as K⁺ rises',p:'Flattened, then lost',qrs:'Progressive widening; sine-wave pattern pre-arrest',st:'Normal early',t:'Tall, narrow-based, symmetric, “tented” — most obvious V2–V4',leads:'Precordial and inferior',key:'Peaked T → P flattening → QRS widening → sine wave: treat with calcium first'}},
+{id:'hypok', g:'Electrolytes & Drugs', name:'Hypokalemia', rate:[60,100],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{qtc:r.u(0.42,0.45)}), td=vn(sp.t.v); sp.t.v=vs(td,r.u(0.1,0.16)); sp.st={v:vs(td,-r.u(0.04,0.06)), r1:0.01, r2:0.04}; sp.u=vs(td,r.u(0.16,0.22)); sinus(E,rt,sp); E.caption='Flat T waves followed by prominent U waves'; },
+ ans:{chamb:['none'],stt:['flatU','depression'],loc:['none','diffuse']},
+ hl:[{leads:['V2','V3','V4'],kind:'note',txt:'U waves'}],
+ crit:{axis:'Normal',int:'Apparent QT (really QU) prolonged',p:'May increase in amplitude',qrs:'Normal',st:'Mild depression',t:'Flattened, may merge with the U wave',leads:'Best in V2–V3',key:'Prominent U wave (≥ T-wave height) — check Mg²⁺ too; risk of torsades'}},
+{id:'hyperca', g:'Electrolytes & Drugs', name:'Hypercalcemia', rate:[60,95],
+ gen:(E,rt)=>{ const r=E.rng; sinus(E,rt,baseSpec(r,{qtc:r.u(0.3,0.33)})); E.caption='Very short ST segment — T wave arises right after the QRS'; },
+ ans:{chamb:['none'],stt:['none'],loc:['none']},
+ hl:[{leads:['II','V2','V3'],kind:'note',txt:'short ST/QT'}],
+ crit:{axis:'Normal',int:'QTc short (< 360 ms)',p:'Normal',qrs:'Normal (Osborn waves if severe)',st:'Shortened or absent',t:'Begins immediately after the QRS',leads:'Global',key:'Short QT from a short ST segment — think malignancy, hyperparathyroidism'}},
+{id:'hypoca', g:'Electrolytes & Drugs', name:'Hypocalcemia', rate:[60,95],
+ gen:(E,rt)=>{ const r=E.rng; sinus(E,rt,baseSpec(r,{qtc:r.u(0.49,0.54)})); E.caption='Long, flat ST segment with a normal-shaped T wave'; },
+ ans:{chamb:['none'],stt:['none'],loc:['none']},
+ hl:[{leads:['II','V2','V3'],kind:'note',txt:'long ST/QT'}],
+ crit:{axis:'Normal',int:'QTc prolonged',p:'Normal',qrs:'Normal',st:'Lengthened (the QT is long because the ST is long)',t:'Normal width and shape',leads:'Global',key:'Long QT with a normal T wave = lengthened ST segment'}},
+{id:'lqt', g:'Electrolytes & Drugs', name:'Prolonged QT interval', rate:[50,85],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{qtc:r.u(0.51,0.58)}); sp.t.s=r.u(0.058,0.07); if(r.chance(0.4)){ sp.t.v2=vs(sp.t.v,0.5); sp.t.d2=0.07; sp.t.s2=0.04; } sinus(E,rt,sp); E.caption='Long QT with a broad (sometimes notched) T wave'; },
+ ans:{chamb:['none'],stt:['none'],loc:['none']},
+ hl:[{leads:['II','V3','V5'],kind:'note',txt:'QTc > 500'}],
+ crit:{axis:'Normal',int:'QTc > 470 (men) / 480 (women) ms; > 500 ms high risk',p:'Normal',qrs:'Normal',st:'Normal',t:'Broad, may be notched or bifid',leads:'Measure in II or V5 (longest QT)',key:'Drugs (antiarrhythmics, macrolides, antipsychotics, ondansetron), electrolytes, congenital — risk of torsades'}},
+{id:'digoxin', g:'Electrolytes & Drugs', name:'Digoxin effect', rate:[55,85],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{qtc:r.u(0.33,0.355), pr:r.u(0.18,0.23), tA:0.3}); sp.st={v:vs(vn([0.6,0.5,0.05]),-r.u(0.12,0.16)), r1:0.012, r2:0.06, de:0.03}; sinus(E,rt,sp); E.caption='Scooped (“Salvador Dalí”) ST depression; short QT'; },
+ ans:{chamb:['none'],stt:['scooped','depression'],loc:['none','lateral','diffuse']},
+ hl:[{leads:['II','V4','V5','V6'],kind:'down',txt:'scooped ST'}],
+ crit:{axis:'Normal',int:'Short QT; PR may lengthen',p:'Normal',qrs:'Normal',st:'Sagging, “reverse tick” depression — best seen in leads with tall R waves',t:'Flattened, low or inverted',leads:'Lateral and inferior',key:'Digoxin EFFECT (therapeutic) — not toxicity, which causes arrhythmias'}},
+{id:'tca', g:'Electrolytes & Drugs', name:'Sodium-channel blockade (TCA toxicity)', rate:[110,140],
+ gen:(E,rt)=>{ const r=E.rng, qd=r.u(0.12,0.145), sp=baseSpec(r,{qd, qtc:r.u(0.46,0.5)}); sp.qrs.push([qd*0.8,0.016*qd/0.13,vs([-0.6,-0.45,0.12],sp.A*r.u(0.6,0.8))]); sp.t.v=vs(sp.t.v,0.7); sinus(E,rt,sp); E.caption='Sinus tachycardia, wide QRS, terminal R in aVR'; },
+ ans:{chamb:['none'],stt:['secondary','none'],loc:['none']},
+ hl:[{leads:['aVR'],kind:'note',txt:'R > 3 mm'},{leads:['I'],kind:'note',txt:'terminal S'}],
+ crit:{axis:'Terminal 40 ms deviated rightward',int:'QRS > 100 ms (seizure risk) / > 160 ms (arrhythmia risk); QTc prolonged',p:'Normal',qrs:'Wide, with tall terminal R in aVR (> 3 mm) and deep S in I/aVL',st:'Secondary',t:'Variable',leads:'aVR; I, aVL',key:'Tachycardia + wide QRS + terminal R in aVR — give sodium bicarbonate'}},
+
+/* ---------- OTHER ---------- */
+{id:'pericarditis', g:'Other', name:'Acute pericarditis', rate:[90,115],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r); sp.st={v:vs([0.45,0.6,0.25],r.u(0.2,0.28)), r1:0.022, r2:0.045}; sp.prseg=vs([-0.3,-0.5,-0.12],r.u(0.15,0.22)); sinus(E,rt,sp); E.caption='Diffuse concave ST elevation with PR depression (PR elevation in aVR)'; },
+ ans:{chamb:['none'],stt:['diffuse'],loc:['diffuse']},
+ hl:[{leads:['I','II','aVF','V2','V3','V4','V5','V6'],kind:'up',txt:'ST↑'},{leads:['aVR'],kind:'down',txt:'ST↓ PR↑'}],
+ crit:{axis:'Normal',int:'Often sinus tachycardia',p:'PR-segment depression (PR elevation in aVR)',qrs:'Normal',st:'Diffuse, concave elevation not confined to one territory; depression only in aVR (± V1)',t:'Upright early; inverts later (stage III)',leads:'Most leads; reciprocal aVR',key:'No reciprocal ST depression (other than aVR/V1) and PR depression distinguish it from STEMI'}},
+{id:'effusion', g:'Other', name:'Pericardial effusion (low voltage + electrical alternans)', rate:[100,125],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{A:r.u(0.3,0.4), pa:0.6, tA:0.45}); sp.alt=r.u(0.6,0.75); sp.altV=vs([0.05,0.06,0.1],r.u(0.6,1)); sinus(E,rt,sp); E.caption='Small complexes whose height alternates beat to beat'; },
+ ans:{chamb:['none'],stt:['none'],loc:['none']},
+ hl:[{leads:['I','II','III','aVR','aVL','aVF'],kind:'note',txt:'< 5 mm'},{leads:['V2','V3'],kind:'note',txt:'alternans'}],
+ crit:{axis:'Normal',int:'Sinus tachycardia',p:'Normal (low amplitude)',qrs:'Low voltage: < 5 mm in all limb leads and/or < 10 mm in all precordial leads; amplitude alternates beat to beat',st:'Normal (may coexist with pericarditis)',t:'Low amplitude',leads:'Global',key:'Tachycardia + low voltage + electrical alternans = tamponade until proven otherwise'}},
+{id:'pe', g:'Other', name:'Acute pulmonary embolism (RV strain)', rate:[105,130],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{ax:[70,100], sep:[0.22,-0.28,0.1]}); sp.qrs[3]=[0.07*sp.k,0.009*sp.k,vs([-0.5,0.08,0.3],sp.A*r.u(0.5,0.7))]; sp.t.v=[0.3,-0.06,-0.12];
+   sp.local=localT({V1:0.8,V2:1,V3:0.8,V4:0.4}, r.u(0.12,0.2)); if(r.chance(0.4)){ sp.p=RAE_P(r,1); E.ans.chamb=['rae','none']; } sinus(E,rt,sp); E.caption='Tachycardia, S1Q3T3, and T inversion V1–V4'; },
+ ans:{chamb:['none'],stt:['twi'],loc:['none','anterior']},
+ hl:[{leads:['I'],kind:'note',txt:'S1'},{leads:['III'],kind:'note',txt:'Q3 T3'},{leads:['V1','V2','V3'],kind:'down',txt:'T inv.'}],
+ crit:{axis:'Rightward shift',int:'Sinus tachycardia (most common finding)',p:'May show right atrial enlargement',qrs:'S in I, Q in III (S1Q3T3); incomplete/complete RBBB possible',st:'Usually normal',t:'Inverted in III and V1–V4 (RV strain)',leads:'I, III; V1–V4',key:'S1Q3T3 is specific but insensitive — tachycardia and RV strain are more common'}},
+{id:'hypothermia', g:'Other', name:'Hypothermia (Osborn waves)', rate:[38,55],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{qtc:r.u(0.47,0.52), qd:r.u(0.095,0.11)}); sp.jw=vs(vn([0.55,0.6,0.25]),r.u(0.3,0.45)); sinus(E,rt,sp); E.caption='Positive hump at the J point (Osborn wave), bradycardia, long QT'; },
+ ans:{chamb:['none'],stt:['jwave'],loc:['none','diffuse']},
+ hl:[{leads:['II','aVF','V3','V4','V5'],kind:'note',txt:'Osborn wave'}],
+ crit:{axis:'Normal',int:'Sinus bradycardia; prolonged PR, QRS and QT',p:'Normal',qrs:'Osborn (J) wave — positive deflection at the J point, larger as temperature falls',st:'J-point elevation',t:'May invert',leads:'Inferior and lateral precordial',key:'Bradycardia + Osborn waves (± shivering artifact) — rewarm; risk of VF'}},
+{id:'brugada', g:'Other', name:'Brugada pattern (type 1)', rate:[60,95],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r), a=r.u(0.25,0.38);
+   sp.local=(E,b)=>{ for(const [L,k] of [['V1',1],['V2',0.85],['V3',0.22]]){ E.lg(L,b.J-0.006,0.008,0.12*k); E.lp(L,b.J-0.004,b.J+0.085,0.004,0.045,a*k); E.lg(L,b.pk+0.01,b.T.s*1.05,-(projLead(L,b.T.v)+0.16*k)); } };
+   sinus(E,rt,sp); E.caption='Coved ST elevation ≥ 2 mm in V1–V2 descending into an inverted T'; },
+ ans:{chamb:['none'],stt:['coved'],loc:['none','anterior']},
+ hl:[{leads:['V1','V2'],kind:'up',txt:'coved ST↑'}],
+ crit:{axis:'Normal',int:'Normal (PR may be long)',p:'Normal',qrs:'RBBB-like terminal positivity in V1–V2',st:'Coved elevation ≥ 2 mm at the J point in V1–V2',t:'Inverted in V1–V2',leads:'V1–V2',key:'Sodium-channelopathy with sudden-death risk — ask about syncope and family history'}}
+];
+const RH = {}; RH_LIST.forEach(r=>{ RH[r.id]=r; r.dx=r.id; });
+const DX_NAMES = {}; RH_LIST.forEach(r=>{ DX_NAMES[r.dx]=r.name; });
+const GROUPS = ['Normal & Technical','Conduction','Chamber Enlargement','Ischemia & Infarction','Electrolytes & Drugs','Other'];
+
+// Look-alike patterns used as quick-quiz distractors
+const CONFUSE = {
+  normal:['erepol','lafb','lareversal','hyperca'], erepol:['pericarditis','antstemi','normal','hyperk'], lareversal:['lpfb','normal','rvh','pe'],
+  rbbb:['bifasc','brugada','rvh','wpw'], lbbb:['lvh','wpw','tca','antstemi'], lafb:['normal','bifasc','lpfb','oldinf'], lpfb:['rvh','pe','lareversal','lafb'],
+  bifasc:['rbbb','lafb','lbbb','rvh'], wpw:['lbbb','rbbb','lvh','tca'],
+  lvh:['lbbb','antstemi','lae','digoxin'], rvh:['rbbb','pe','lpfb','poststemi'], lae:['rae','normal','lvh','hypok'], rae:['lae','pe','rvh','normal'],
+  antstemi:['antlat','wellens','erepol','dewinter'], antlat:['antstemi','latstemi','pericarditis','erepol'], latstemi:['antlat','infstemi','lvh','pericarditis'],
+  infstemi:['infpost','pericarditis','oldinf','latstemi'], infpost:['infstemi','poststemi','avrisch','pe'], poststemi:['rvh','infpost','avrisch','wpw'],
+  wellens:['pe','antstemi','lvh','dewinter'], dewinter:['hyperk','antstemi','avrisch','wellens'], avrisch:['digoxin','lvh','poststemi','pericarditis'], oldinf:['infstemi','lafb','pe','normal'],
+  hyperk:['dewinter','erepol','antstemi','hypoca'], hypok:['digoxin','lqt','hypoca','avrisch'], hyperca:['digoxin','normal','hyperk','hypoca'], hypoca:['lqt','hypok','hyperca','normal'],
+  lqt:['hypoca','hypok','hypothermia','tca'], digoxin:['avrisch','lvh','hypok','hyperca'], tca:['lbbb','rbbb','wpw','hyperk'],
+  pericarditis:['erepol','infstemi','antlat','effusion'], effusion:['pericarditis','normal','pe','hypothermia'], pe:['rvh','wellens','rbbb','lpfb'],
+  hypothermia:['erepol','lqt','hypoca','pericarditis'], brugada:['rbbb','antstemi','erepol','wellens']
+};
+
+/* =====================================================================
+   ARTIFACT — modelled at the electrode, then re-derived into each lead
+   ===================================================================== */
+const ELS=['RA','LA','LL','V1','V2','V3','V4','V5','V6'], LIMB_ELS=['RA','LA','LL'];
+const EL_NAMES={RA:'right arm (RA)',LA:'left arm (LA)',LL:'left leg (LL)',V1:'V1',V2:'V2',V3:'V3',V4:'V4',V5:'V5',V6:'V6'};
+function applyArtifact(E, type, sev, rng){
+  if(!type || type==='none') return;
+  const m={mild:0.5,moderate:1,severe:1.7}[sev]||1, a=E.t0, b=E.t1;
+  const add=(el,f)=>{ (E.art[el]=E.art[el]||[]).push(f); };
+  const tremor=k=>{ const env=makeNoise(rng,0.6,a,b);
+    for(const el of ELS){ const limb=LIMB_ELS.includes(el), amp=(limb?0.055:0.03)*k*m*rng.u(0.6,1.3), n=makeNoise(rng,0.007,a,b);
+      add(el,t=>amp*n(t)*(0.45+0.55*Math.max(0,env(t)+0.4))); } };
+  const ac=k=>{ const ph=rng.u(0,6.28);
+    for(const el of ELS){ const amp=0.035*k*m*rng.u(0.15,1.2), dp=rng.u(-0.25,0.25); add(el,t=>amp*Math.sin(2*Math.PI*60*t+ph+dp)); } };
+  const wander=k=>{ const f=rng.u(0.18,0.33), ph=rng.u(0,6.28);
+    for(const el of ELS){ const limb=LIMB_ELS.includes(el), amp=(limb?0.09:0.24)*k*m*rng.u(0.5,1.2), p=ph+rng.u(-0.8,0.8), n=makeNoise(rng,1.6,a,b);
+      add(el,t=>amp*(0.75*Math.sin(2*Math.PI*f*t+p)+0.45*n(t))); } };
+  const loose=k=>{
+    const el=rng.pick(['RA','LA','LL','RA','LA','LL','V1','V2','V3','V4','V5','V6']); E.looseEl=el;
+    const list=[{s:rng.u(0.3,2.2),d:rng.u(0.4,1.1),off:rng.u(-0.45,0.45)}];
+    for(let t=3+rng.u(0,2); t<b; t+=rng.u(1.8,4.5)) list.push({s:t,d:rng.u(0.3,1.1),off:rng.u(-0.45,0.45)});
+    const n=makeNoise(rng,0.03,a,b), n2=makeNoise(rng,0.012,a,b), n3=makeNoise(rng,0.004,a,b);
+    add(el,t=>{ let lo=0,hi=list.length-1; while(lo<hi){ const mid=(lo+hi+1)>>1; if(list[mid].s<=t) lo=mid; else hi=mid-1; }
+      const B=list[lo], base=0.025*k*m*n3(t); if(t<B.s||t>B.s+B.d) return base;
+      const env=Math.sin(Math.PI*(t-B.s)/B.d); return base+1.1*k*m*env*(0.7*n(t)+0.3*n2(t)+B.off); });
+  };
+  if(type==='tremor') tremor(1); else if(type==='ac') ac(1); else if(type==='wander') wander(1); else if(type==='loose') loose(1);
+  else if(type==='mixed'){ tremor(0.7); wander(0.7); }
+}
+
+/* =====================================================================
+   BUILD + ANSWER KEY
+   ===================================================================== */
+function buildEcg(id, seed, rate, art, live){
+  const R=RH[id], rng=makeRng(seed), D=live?LIVE_S:PAGE_S;
+  const E=new Ecg(rng, -3, D+1.5);
+  const rt = rate!=null ? rate : Math.round(rng.u(R.rate[0],R.rate[1]));
+  E.rate=rt; R.gen(E, rt);
+  if(art && art.type && art.type!=='none') applyArtifact(E, art.type, art.sev, makeRng((seed*7919+13)>>>0));
+  E.beats.sort((x,y)=>x.t-y.t);
+  E.L=render(E, D); E.D=D; E.id=id; E.hl = E.hl || R.hl || [];
+  return E;
+}
+const RATE_BANDS = [
+  {k:'lt60', label:'Less than 60/min', lo:0, hi:59},
+  {k:'n', label:'60–100/min', lo:60, hi:100},
+  {k:'t1', label:'101–150/min', lo:101, hi:150},
+  {k:'t2', label:'More than 150/min', lo:151, hi:9999}
+];
+function axisOf(E){
+  const bs=E.beats.filter(b=>b.on>1.5&&b.off<8.5); const b=bs[Math.floor(bs.length/2)]||E.beats[0];
+  let I=0, F=0; const i0=Math.round(b.on/DT)-10, i1=Math.round(b.off/DT)+10;
+  for(let i=Math.max(0,i0);i<=Math.min(E.L.I.length-1,i1);i++){ I+=E.L.I[i]; F+=E.L.aVF[i]; }
+  return Math.round(Math.atan2(F, I)*180/Math.PI);
+}
+function axisCats(d){
+  const s=new Set(), m=8, inR=(lo,hi)=>d>=lo-m&&d<=hi+m;
+  if(inR(-30,90)) s.add('normal'); if(inR(-90,-30)) s.add('lad'); if(inR(90,180)) s.add('rad'); if(inR(-180,-90)||d>=180-m) s.add('extreme');
+  if(d<=-180+m) s.add('rad');
+  return [...s];
+}
+function band(v, cuts){ // cuts: [[key,lo,hi],...] with 5% tolerance at the edges
+  const s=new Set(); for(const c of cuts) if(v>=c[1]-c[3] && v<=c[2]+c[3]) s.add(c[0]); return [...s];
+}
+function computeTruth(E){
+  const R=RH[E.id], bs=E.beats.filter(b=>b.t>=0&&b.t<=PAGE_S), sp=E.sp;
+  let sum=0; for(let i=1;i<bs.length;i++) sum+=bs[i].t-bs[i-1].t;
+  const vals=[60/(sum/(bs.length-1)), bs.length*6, E.rate], rate=new Set();
+  for(const v of vals) for(const b of RATE_BANDS) if(v>=b.lo-4 && v<=b.hi+4) rate.add(b.k);
+  const ax=axisOf(E), pr=sp.pr*1000, qrs=sp.qd*1000, qtc=sp.qtc*1000;
+  const a=Object.assign({}, R.ans, E.ans);
+  return {rate:[...rate], axis:axisCats(ax), pr:band(pr,[['short',0,119,5],['normal',120,200,5],['long',201,999,5]]),
+    qrs:band(qrs,[['normal',0,109,4],['ivcd',110,119,4],['wide',120,999,4]]), qtc:band(qtc,[['short',0,359,10],['normal',360,460,10],['long',461,999,10]]),
+    chamb:a.chamb, stt:a.stt, loc:a.loc,
+    m:{rate:Math.round(60/(sum/(bs.length-1))), axis:ax, pr:Math.round(pr/10)*10, qrs:Math.round(qrs/10)*10, qt:Math.round(sp.qtc*Math.sqrt(60/E.rate)*100)*10, qtc:Math.round(qtc/10)*10}};
+}
+
+/* Systematic answer options */
+const OPT = {
+  rate: RATE_BANDS.map(b=>[b.k,b.label]),
+  axis: [['normal','Normal (−30° to +90°)'],['lad','Left axis deviation (−30° to −90°)'],['rad','Right axis deviation (+90° to +180°)'],['extreme','Extreme axis (−90° to ±180°)']],
+  pr: [['normal','Normal (120–200 ms)'],['short','Short (< 120 ms)'],['long','Prolonged (> 200 ms)']],
+  qrs: [['normal','Normal (< 110 ms)'],['ivcd','Borderline / incomplete (110–119 ms)'],['wide','Wide (≥ 120 ms)']],
+  qtc: [['short','Short (< 360 ms)'],['normal','Normal (360–460 ms)'],['long','Prolonged (> 460 ms)']],
+  chamb: [['none','No hypertrophy or atrial enlargement'],['lvh','Left ventricular hypertrophy'],['rvh','Right ventricular hypertrophy'],['lae','Left atrial enlargement'],['rae','Right atrial enlargement']],
+  stt: [['none','No significant ST–T abnormality'],['regional','Regional ST elevation with reciprocal depression'],['diffuse','Diffuse concave ST elevation (± PR depression)'],['depression','ST depression (subendocardial pattern)'],['twi','T-wave inversion or biphasic T without ST elevation'],['dewinter','Upsloping J-point depression with tall symmetric T waves'],['secondary','Secondary (discordant) ST–T changes from abnormal depolarization'],['peaked','Tall, narrow, peaked T waves'],['flatU','Flattened T waves with prominent U waves'],['scooped','Scooped (sagging) ST depression'],['jwave','J-point notching or Osborn (J) waves'],['coved','Coved ST elevation with T inversion in V1–V2']],
+  loc: [['none','Not applicable / not localized'],['anterior','Anterior / anteroseptal (V1–V4)'],['lateral','Lateral (I, aVL, V5–V6)'],['inferior','Inferior (II, III, aVF)'],['posterior','Posterior (ST depression V1–V3)'],['infpost','Inferior + posterior'],['antlat','Anterolateral (V1–V6, I, aVL)'],['diffuse','Diffuse (multiple territories)'],['avr','Diffuse ST depression with ST elevation in aVR']]
+};
+const STEPS=['rate','axis','pr','qrs','qtc','chamb','stt','loc'];
+const STEP_NAMES = {rate:'Rate', axis:'Axis', pr:'PR interval', qrs:'QRS duration', qtc:'QTc', chamb:'Hypertrophy / enlargement', stt:'ST–T changes', loc:'Location', dx:'Interpretation'};
+function optLabel(step, k){ const o=OPT[step].find(x=>x[0]===k); return o?o[1]:'—'; }
+
+
+/* =====================================================================
+   EMR-SIM ADDITIONS — extra patterns
+   E.opt carries optional per-case settings (pr in seconds, ratio for
+   Wenckebach) supplied by the EMR case definition.
+   ===================================================================== */
+function addPattern(p){ RH_LIST.push(p); RH[p.id]=p; p.dx=p.id; DX_NAMES[p.id]=p.name; }
+addPattern({id:'sinusBrady', g:'Rhythm', name:'Sinus bradycardia', rate:[40,59],
+  gen:(E,rt)=>sinus(E,rt,baseSpec(E.rng)), ans:N_ANS, crit:{key:'Sinus rhythm below 60/min'}});
+addPattern({id:'sinusTach', g:'Rhythm', name:'Sinus tachycardia', rate:[101,145],
+  gen:(E,rt)=>sinus(E,rt,baseSpec(E.rng,{pr:E.rng.u(0.12,0.16)})), ans:N_ANS, crit:{key:'Sinus rhythm above 100/min'}});
+addPattern({id:'avb1', g:'Conduction', name:'First-degree AV block', rate:[50,95],
+  gen:(E,rt)=>{ const r=E.rng; sinus(E,rt,baseSpec(r,{pr:(E.opt&&E.opt.pr)||r.u(0.22,0.27)})); }, ans:N_ANS, crit:{key:'PR > 200 ms with every P conducted'}});
+addPattern({id:'wenckebach', g:'Conduction', name:'Second-degree AV block, Mobitz I (Wenckebach)', rate:[60,90],
+  gen:(E,rt)=>{
+    const r=E.rng, sp=baseSpec(r,{pr:r.u(0.18,0.21)}), PP=60/rt, n=(E.opt&&E.opt.ratio)||3, inc=[0,0.12,0.17,0.2,0.22];
+    E.sp=sp; let t=E.t0+r.u(0,PP), k=0, i=0;
+    while(t<E.t1){
+      const pos=k%n;
+      if(pos===n-1){ for(const c of sp.p) E.g3(t+c[0],c[1],c[2]); }      // non-conducted P
+      else { const pr=sp.pr+inc[pos]; E.beat(t+pr, Object.assign({},sp,{pr}), {rr:PP*n/(n-1), i}); i++; }
+      t+=PP*(1+r.u(-0.01,0.01)); k++;
+    }
+  }, ans:N_ANS, crit:{key:'Progressive PR prolongation until a P wave fails to conduct; grouped beating'}});
+addPattern({id:'antTwi', g:'Ischemia & Infarction', name:'Anterior T-wave inversion (V2–V4)', rate:[60,100],
+  gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r); sp.local=localT({V1:0.3,V2:1,V3:1,V4:0.9}, r.u(0.3,0.45)); sinus(E,rt,sp); },
+  ans:{chamb:['none'],stt:['twi'],loc:['anterior']}, crit:{key:'Symmetric T inversion V2–V4 without ST elevation'}});
+addPattern({id:'hyperkSevere', g:'Electrolytes & Drugs', name:'Hyperkalemia (advanced — P waves lost)', rate:[55,95],
+  gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{qd:r.u(0.108,0.118), pa:0.06, pr:0.2}); sp.t={v:vs(vn(sp.t.v),r.u(1.0,1.25)), s:r.u(0.025,0.03), sym:true}; sinus(E,rt,sp); },
+  ans:{chamb:['none'],stt:['peaked'],loc:['diffuse']}, crit:{key:'Peaked T waves, widening QRS, P waves flattened to absent'}});
+addPattern({id:'lvhLaePeaked', g:'Chamber Enlargement', name:'LVH + left atrial enlargement with peaked T waves', rate:[60,100],
+  gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{A:r.u(1.55,1.75), ax:[0,50], zb:r.u(0.85,0.95), qd:r.u(0.09,0.1)}); sp.p=LAE_P(r,r.u(0.95,1.1));
+    sp.t={v:vs(vn(sp.t.v),r.u(0.8,1.0)), s:r.u(0.028,0.032), sym:true}; sinus(E,rt,sp); },
+  ans:{chamb:['lvh','lae'],stt:['peaked'],loc:['none']}, crit:{key:'High precordial voltage, P mitrale, tall narrow T waves'}});
+
+/* Let the normal pattern honour a case-specified PR interval (seconds). */
+RH.normal.gen = (E,rt)=>sinus(E,rt,baseSpec(E.rng,{pr:(E.opt&&E.opt.pr)||undefined}));
+
+/* Patterns where the generated intervals are meaningful for a written read */
+const AUTO_READ = {normal:1, sinusBrady:1, sinusTach:1};
+
+/* =====================================================================
+   STATIC 12-LEAD RENDERER (printed-page style)
+   ===================================================================== */
+const PCOL = {bg:'#fff', small:'#f6caca', big:'#e59a9a', trace:'#111418', lab:'#3a1f1f', head:'#1a2530', sub:'#4d5a66'};
+const HEAD_MM = 18, FOOT_MM = 7;
+function drawPage(E, o){
+  o = o || {};
+  const p = o.ppm || 6, Wpx = Math.round(W_MM*p), Hpx = Math.round((HEAD_MM+H_MM+FOOT_MM)*p);
+  const cv = document.createElement('canvas'); cv.width = Wpx; cv.height = Hpx;
+  const c = cv.getContext('2d'); if(!c) return null;
+  c.fillStyle='#fff'; c.fillRect(0,0,Wpx,Hpx);
+  // header
+  c.fillStyle=PCOL.head; c.textBaseline='alphabetic'; c.textAlign='left';
+  c.font='700 '+Math.round(4.2*p)+'px Arial,Helvetica,sans-serif';
+  c.fillText(o.title||'12-Lead EKG', 3*p, 7*p);
+  c.font='400 '+Math.round(3.1*p)+'px Arial,Helvetica,sans-serif'; c.fillStyle=PCOL.sub;
+  if(o.line1) c.fillText(o.line1, 3*p, 12.2*p);
+  if(o.line2) c.fillText(o.line2, 3*p, 16.4*p);
+  c.textAlign='right';
+  if(o.right1) c.fillText(o.right1, (W_MM-3)*p, 7*p);
+  if(o.right2) c.fillText(o.right2, (W_MM-3)*p, 12.2*p);
+  // grid
+  const oy = HEAD_MM*p;
+  c.save(); c.translate(0, oy);
+  const gridSet=(big)=>{ c.beginPath();
+    for(let i=0;i<=W_MM;i++){ if((i%5===0)!==big) continue; const x=Math.round(i*p)+0.5; c.moveTo(x,0); c.lineTo(x,H_MM*p); }
+    for(let j=0;j<=H_MM;j++){ if((j%5===0)!==big) continue; const y=Math.round(j*p)+0.5; c.moveTo(0,y); c.lineTo(W_MM*p,y); }
+    c.stroke(); };
+  c.lineWidth=1; c.strokeStyle=PCOL.small; gridSet(false);
+  c.lineWidth=Math.max(1,p/4); c.strokeStyle=PCOL.big; gridSet(true);
+  // calibration pulses + column ticks + lead labels
+  c.strokeStyle=PCOL.trace; c.lineWidth=Math.max(1.2,p*0.27);
+  for(const yb of ROW_BASE){ const y0=yb*p, y1=(yb-10)*p; c.beginPath(); c.moveTo(1*p,y0); c.lineTo(3*p,y0); c.lineTo(3*p,y1); c.lineTo(8*p,y1); c.lineTo(8*p,y0); c.lineTo(9.5*p,y0); c.stroke(); }
+  for(let r=0;r<3;r++) for(let k=1;k<4;k++){ const x=Math.round((LEFT_MM+k*COL_S*MM_PER_S)*p)+0.5; c.beginPath(); c.moveTo(x,(ROW_BASE[r]-4)*p); c.lineTo(x,(ROW_BASE[r]+4)*p); c.stroke(); }
+  c.font='700 '+Math.round(3.4*p)+'px Arial,Helvetica,sans-serif'; c.fillStyle=PCOL.lab; c.textAlign='left';
+  LAYOUT.forEach((row,ri)=>row.forEach((L,ci)=>{ c.fillText(L,(LEFT_MM+ci*COL_S*MM_PER_S+1.5)*p,(ROW_BASE[ri]-14)*p); }));
+  c.fillText(RHY_LEAD,(LEFT_MM+1.5)*p,(ROW_BASE[3]-14)*p);
+  // traces
+  c.strokeStyle=PCOL.trace; c.lineWidth=Math.max(1.1,p*0.24); c.lineJoin='round';
+  const Hd=H_MM*p;
+  const trace=(L,row,a,b)=>{ const buf=E.L[L]; const i0=Math.max(0,Math.ceil(a/DT)), i1=Math.min(buf.length-1,Math.floor(b/DT)); if(i1<=i0) return;
+    c.beginPath(); for(let i=i0;i<=i1;i++){ const x=(LEFT_MM+i*DT*MM_PER_S)*p; let y=(ROW_BASE[row]-buf[i]*MM_PER_MV)*p; y=Math.max(1,Math.min(Hd-1,y)); if(i===i0) c.moveTo(x,y); else c.lineTo(x,y); } c.stroke(); };
+  LAYOUT.forEach((row,ri)=>row.forEach((L,ci)=>{ trace(L,ri,ci*COL_S,(ci+1)*COL_S); }));
+  trace(RHY_LEAD,3,0,PAGE_S);
+  c.restore();
+  // footer
+  c.font='400 '+Math.round(2.8*p)+'px Arial,Helvetica,sans-serif'; c.fillStyle=PCOL.sub; c.textAlign='left';
+  c.fillText('25 mm/s   10 mm/mV   0.05–150 Hz   ·   Simulated tracing for education — not a patient recording', 3*p, (HEAD_MM+H_MM+5)*p);
+  return cv;
+}
+
+/* =====================================================================
+   PUBLIC API
+   ===================================================================== */
+function clampRate(id, rate){
+  const R=RH[id]; if(!R) return 75;
+  const v = Number(rate);
+  if(!isFinite(v) || v<=0) return Math.round((R.rate[0]+R.rate[1])/2);
+  return Math.round(Math.max(R.rate[0], Math.min(R.rate[1], v)));
+}
+function normSpec(spec){
+  spec = spec || {};
+  const id = RH[spec.pattern] ? spec.pattern : 'normal';
+  return { pattern:id, rate:clampRate(id, spec.rate), seed:(spec.seed>>>0)||1, pr:spec.pr||null, ratio:spec.ratio||null };
+}
+function build(spec){
+  const s = normSpec(spec), R=RH[s.pattern], rng=makeRng(s.seed);
+  const E=new Ecg(rng, -3, PAGE_S+1.5); E.opt={pr:s.pr, ratio:s.ratio}; E.rate=s.rate;
+  R.gen(E, s.rate); E.beats.sort((x,y)=>x.t-y.t);
+  E.L=render(E, PAGE_S); E.D=PAGE_S; E.id=s.pattern; E.hl=R.hl||[];
+  return E;
+}
+function axisWord(d){ if(d>=-30&&d<=90) return 'normal axis'; if(d<-30&&d>=-90) return 'left axis deviation'; if(d>90&&d<=180) return 'right axis deviation'; return 'extreme axis'; }
+function measure(spec){ const E=build(spec); return computeTruth(E).m; }
+/* A plain-language read for the rhythm-only patterns (used when a case has
+   no hand-written EKG report). Other patterns return null — their report
+   text comes from the case or the facilitator. */
+function autoRead(spec){
+  const s=normSpec(spec); if(!AUTO_READ[s.pattern]) return null;
+  const m=measure(s), rate=m.rate;
+  const rhythm = rate<60 ? 'Sinus bradycardia' : (rate>100 ? 'Sinus tachycardia' : 'Normal sinus rhythm');
+  const ax=(m.axis>0?'+':'')+m.axis+'°';
+  return {
+    findings: rhythm+' at '+rate+'/min. PR '+m.pr+' ms, QRS '+m.qrs+' ms, QT/QTc '+m.qt+'/'+m.qtc+' ms. QRS axis '+ax+' ('+axisWord(m.axis)+'). No pathologic Q waves. No acute ST-segment or T-wave changes.',
+    impression: rhythm+(rate>=60&&rate<=100 ? '; normal EKG.' : '; otherwise normal EKG.')
+  };
+}
+const cache = {};
+function toDataURL(spec, header){
+  const s=normSpec(spec), h=header||{};
+  const key=[s.pattern,s.rate,s.seed,s.pr,s.ratio,h.title,h.line1,h.line2,h.right1,h.right2].join('|');
+  if(cache[key]) return cache[key];
+  let url=null;
+  try{ const cv=drawPage(build(s), h); url = cv ? cv.toDataURL('image/png') : null; }catch(e){ url=null; }
+  cache[key]=url; return url;
+}
+function patternFor(rate){ return rate<60 ? 'sinusBrady' : (rate>100 ? 'sinusTach' : 'normal'); }
+
+window.EKGEngine = {
+  patterns: ()=>RH_LIST.map(r=>({id:r.id, name:r.name, group:r.g, rate:r.rate.slice()})),
+  groups: ()=>{ const g=[]; RH_LIST.forEach(r=>{ if(g.indexOf(r.g)<0) g.push(r.g); }); return g; },
+  has: id=>!!RH[id],
+  name: id=>RH[id] ? RH[id].name : id,
+  normSpec, measure, autoRead, toDataURL, patternFor, newSeed
+};
+})();
+
 (function(){
   'use strict';
   /* =========================================================================
@@ -360,11 +1048,18 @@
         'DATE OF SERVICE: '+fmtDate(ts)+'\n'+
         'SOURCE: '+(e.orderedBy || defaultBy)+'\n\n'+
         'FINDINGS:\n'+findings+'\n\nIMPRESSION:\n'+impression;
+      const priorResult = { kind:'text', text: text };
+      const priorRefs = (Array.isArray(e.images) ? e.images : []).map(function(id){ return { lib:id }; });
+      if (e.typeId==='ekg' && !priorRefs.length && e.tracing && e.tracing.pattern && window.EKGEngine){
+        priorRefs.push({ ekg: window.EKGEngine.normSpec({ pattern:e.tracing.pattern, rate:e.tracing.rate, pr:e.tracing.pr, ratio:e.tracing.ratio,
+          seed: (Math.abs(String(e.date).split('').reduce(function(h,c){ return (h*31+c.charCodeAt(0))|0; }, 7))||1) }) });
+      }
+      if (priorRefs.length) priorResult.images = priorRefs;
       out.push({
         id: uid('ord'), category:'imaging', itemId: e.typeId, label: t.label,
         medData: null, historical: true,
         orderedBy: e.orderedBy || defaultBy, orderedAt: ts, resultAt: ts,
-        status: 'resulted', result: { kind:'text', text: text },
+        status: 'resulted', result: priorResult,
         critical: false, expanded: false
       });
     });
@@ -534,16 +1229,337 @@
     return order.map(function(cat){ return { category:cat, items:groups[cat] }; });
   }
 
-  function buildImagingReportText(patient, imgId, clinicianName){
+  function buildImagingReportText(patient, imgId, clinicianName, plan){
     const t = IMAGING_TYPES[imgId];
     const custom = (patient.imagingFindings||{})[imgId] || {};
-    const findings = custom.findings || t.defFindings;
-    const impression = custom.impression || t.defImpression;
+    plan = plan || {};
+    const findings = plan.findings || custom.findings || t.defFindings;
+    const impression = plan.impression || custom.impression || t.defImpression;
     const who = clinicianName ? ('Ordering provider: '+clinicianName) : 'Ordering provider: (not specified)';
     return 'EXAMINATION: '+t.exam+'\n'+
       'CLINICAL HISTORY: '+(patient.chiefComplaint||'—')+'\n'+who+'\n\n'+
       'FINDINGS:\n'+findings+'\n\n'+
       'IMPRESSION:\n'+impression;
+  }
+
+
+  /* ---------------------------------------------------------------
+     IMAGING IMAGES (PACS-lite)
+     Images live in images/ and are catalogued in imaging-library.js
+     (window.IMAGING_LIBRARY / IMAGING_DEFAULTS / IMAGING_ASSIGNMENTS).
+     EKGs are drawn by the EKG engine at the top of this file (window.EKGEngine) from a stored
+     {pattern, rate, seed}. Only small references are ever saved to
+     localStorage — never the pictures themselves.
+
+     Which images a study gets is decided when it RESULTS (first match):
+       1. active Facilitator stage  → stage.imaging[studyId]
+       2. IMAGING_ASSIGNMENTS[patientId][studyId]
+       3. patient.imagingFindings[studyId].images / .tracing
+       4. IMAGING_DEFAULTS[studyId]
+       5. EKG only: a normal / brady / tachy tracing at the admission HR,
+          with a matching written read (only when the case has no
+          hand-written EKG report).
+     Already-resulted studies keep what they resulted with.
+  --------------------------------------------------------------- */
+  const IMG_LIB      = (window.IMAGING_LIBRARY && typeof window.IMAGING_LIBRARY==='object') ? window.IMAGING_LIBRARY : {};
+  const IMG_DEFAULTS = (window.IMAGING_DEFAULTS && typeof window.IMAGING_DEFAULTS==='object') ? window.IMAGING_DEFAULTS : {};
+  const IMG_ASSIGN   = (window.IMAGING_ASSIGNMENTS && typeof window.IMAGING_ASSIGNMENTS==='object') ? window.IMAGING_ASSIGNMENTS : {};
+  const LOCAL_IMAGES = {};   // session-only images loaded from the facilitator's computer: id -> {src,label,tags}
+  function ekgEngine(){ return window.EKGEngine || null; }
+  function imgLookup(id){ return LOCAL_IMAGES[id] || IMG_LIB[id] || null; }
+  function nonEmptyList(a){ return Array.isArray(a) && a.length ? a : null; }
+  function normAssignment(a){
+    if (!a) return {};
+    if (Array.isArray(a)) return { images:a };
+    return (typeof a==='object') ? a : {};
+  }
+
+  function resolveImagingPlan(patient, typeId){
+    const custom = (patient.imagingFindings||{})[typeId] || {};
+    const stg = getActiveLabStage(patient.id);
+    const stage = (stg && stg.imaging && stg.imaging[typeId]) || {};
+    const asg = normAssignment((IMG_ASSIGN[patient.id]||{})[typeId]);
+    const plan = { images:[], tracing:null, findings:null, impression:null };
+
+    plan.images = nonEmptyList(stage.images) || nonEmptyList(asg.images) || nonEmptyList(custom.images) ||
+                  nonEmptyList(IMG_DEFAULTS[typeId]) || [];
+    plan.images = plan.images.slice();
+
+    // Report text: the most specific layer that supplied text wins.
+    plan.findings   = stage.findings   || asg.findings   || null;
+    plan.impression = stage.impression || asg.impression || null;
+
+    if (typeId==='ekg' && !plan.images.length && ekgEngine()){
+      const E = ekgEngine();
+      const hr = parseFloat((patient.vitals||{}).hr) || 75;
+      let tracing = null, layerHasText = false;
+      if (stage.tracing && stage.tracing.pattern){ tracing = stage.tracing; layerHasText = !!(stage.findings||stage.impression); }
+      else if (asg.tracing && asg.tracing.pattern){ tracing = asg.tracing; layerHasText = !!(asg.findings||asg.impression); }
+      else if (custom.tracing && custom.tracing.pattern){ tracing = custom.tracing; layerHasText = true; }
+      else if (!custom.findings){ tracing = { pattern: E.patternFor(hr), rate: hr }; layerHasText = false; }
+      // A case with a hand-written EKG read but no tracing spec gets no picture
+      // rather than a normal tracing that contradicts its report.
+      if (tracing){
+        const spec = E.normSpec({ pattern:tracing.pattern, rate: tracing.rate || hr, pr:tracing.pr, ratio:tracing.ratio, seed:E.newSeed() });
+        plan.tracing = spec;
+        if (!layerHasText && !plan.findings){
+          const read = E.autoRead(spec);
+          if (read){ plan.findings = read.findings; plan.impression = plan.impression || read.impression; }
+          else {
+            const m = E.measure(spec);
+            plan.findings = 'Ventricular rate approximately '+m.rate+'/min. See tracing for full interpretation.';
+            plan.impression = plan.impression || E.name(spec.pattern)+'.';
+          }
+        }
+      }
+    }
+    return plan;
+  }
+
+  function planToRefs(plan){
+    const refs = (plan.images||[]).map(function(id){ return { lib:id }; });
+    if (plan.tracing) refs.push({ ekg: plan.tracing });
+    return refs;
+  }
+
+  function ekgHeaderFor(patient, ts){
+    return {
+      title: '12-Lead EKG',
+      line1: (patient.last||'').toUpperCase()+', '+(patient.first||'')+'    MRN '+(patient.mrn||'—')+'    DOB '+(patient.dob||'—'),
+      line2: calcAge(patient.dob)+' y '+(patient.sex||'')+'    Room '+(patient.room||'—')+'    Ordering: '+(patient.attending||'—'),
+      right1: ts ? fmtDateTime(ts) : '',
+      right2: 'Training EMR'
+    };
+  }
+
+  /* Resolve one stored image reference to something drawable. */
+  function refInfo(ref, patient, order){
+    if (ref && ref.ekg){
+      const E = ekgEngine();
+      const src = E ? E.toDataURL(ref.ekg, ekgHeaderFor(patient, order && (order.resultAt||order.orderedAt))) : null;
+      return { src:src, label:'12-lead tracing', isEkg:true, missing: src ? null : 'EKG generator unavailable in this browser' };
+    }
+    const id = ref && ref.lib;
+    const item = imgLookup(id);
+    if (!item){
+      return { src:null, label:id||'image', isEkg:false,
+        missing: (id && id.indexOf('local-')===0) ? 'Session image no longer available (loaded from a computer in an earlier session)' : 'Not in imaging-library.js: '+id };
+    }
+    return { src:item.src, label:item.label||id, isEkg:false, missing:null, credit:item.credit||'' };
+  }
+
+  function imageThumbsHtml(order, patient){
+    const refs = (order.result && order.result.images) || [];
+    if (!refs.length) return '';
+    return '<div class="img-thumbs">'+refs.map(function(ref, i){
+      const info = refInfo(ref, patient, order);
+      const inner = info.src
+        ? '<img class="pacs-thumb-img" src="'+escapeHtml(info.src)+'" alt="'+escapeHtml(order.label+' — '+info.label)+'" loading="lazy">'
+        : '<span class="img-missing">'+escapeHtml(info.missing||'Unavailable')+'</span>';
+      return '<button type="button" class="img-thumb'+(info.isEkg?' is-ekg':'')+'" data-pacs-order="'+order.id+'" data-pacs-idx="'+i+'" title="Open in image viewer">'+
+        '<span class="img-thumb-frame">'+inner+'</span><span class="img-thumb-label">'+escapeHtml(info.label)+'</span></button>';
+    }).join('')+'</div>';
+  }
+
+  /* A file that fails to load (missing from images/, bad URL) shows a clear
+     placeholder instead of a broken-image icon. */
+  document.addEventListener('error', function(e){
+    const t = e.target;
+    if (!t || t.tagName!=='IMG') return;
+    if (t.classList.contains('pacs-thumb-img') || t.classList.contains('facimg-img')){
+      const span = document.createElement('span');
+      span.className = 'img-missing';
+      span.textContent = 'File not found: '+(t.getAttribute('src')||'');
+      t.replaceWith(span);
+    } else if (t.id==='pacsImg'){
+      pacsShowMissing('File not found: '+(t.getAttribute('src')||''));
+    }
+  }, true);
+
+  /* ---------- Viewer ---------- */
+  const PACS = { open:false, patient:null, order:null, refs:[], idx:0, z:1, tx:0, ty:0, bright:100, contrast:100, invert:false, drag:null, reportOpen:true };
+  function pacsEl(id){ return document.getElementById(id); }
+
+  function openPacsViewer(patientId, orderId, idx){
+    const p = PATIENT_BY_ID[patientId];
+    const order = (STATE.orders[patientId]||[]).find(function(o){ return o.id===orderId; });
+    if (!p || !order || !pacsEl('pacsModal')) return;
+    PACS.open = true; PACS.patient = p; PACS.order = order;
+    PACS.refs = (order.result && order.result.images) || [];
+    PACS.idx = Math.max(0, Math.min(PACS.refs.length-1, idx||0));
+    pacsEl('pacsTitle').textContent = order.label;
+    pacsEl('pacsSub').textContent = p.last+', '+p.first+'  ·  MRN '+p.mrn+'  ·  '+(order.historical ? 'Outside study '+fmtDate(order.resultAt) : 'Resulted '+fmtDateTime(order.resultAt));
+    pacsEl('pacsReportText').textContent = (order.result && order.result.text) || 'No report on file.';
+    pacsEl('pacsModal').classList.add('open');
+    pacsEl('pacsModal').setAttribute('aria-hidden','false');
+    pacsRenderSeries();
+    pacsShow(PACS.idx);
+    pacsApplyReport();
+    pacsEl('pacsClose').focus();
+  }
+
+  function closePacsViewer(){
+    PACS.open = false;
+    const m = pacsEl('pacsModal');
+    if (m){ m.classList.remove('open'); m.setAttribute('aria-hidden','true'); }
+    const img = pacsEl('pacsImg'); if (img) img.removeAttribute('src');
+  }
+
+  function pacsRenderSeries(){
+    const host = pacsEl('pacsSeries');
+    if (!PACS.refs.length){ host.innerHTML = '<div class="pacs-series-empty">No images</div>'; return; }
+    host.innerHTML = PACS.refs.map(function(ref, i){
+      const info = refInfo(ref, PACS.patient, PACS.order);
+      return '<button type="button" class="pacs-series-item'+(i===PACS.idx?' on':'')+'" data-series-idx="'+i+'">'+
+        (info.src ? '<img src="'+escapeHtml(info.src)+'" alt="">' : '<span class="img-missing">Missing</span>')+
+        '<span>'+(i+1)+'. '+escapeHtml(info.label)+'</span></button>';
+    }).join('');
+  }
+
+  function pacsShowMissing(msg){
+    const img = pacsEl('pacsImg'), miss = pacsEl('pacsMissing');
+    img.style.display = 'none';
+    miss.textContent = msg; miss.style.display = 'flex';
+  }
+
+  function pacsShow(i){
+    PACS.idx = i;
+    Array.prototype.forEach.call(document.querySelectorAll('.pacs-series-item'), function(b){
+      b.classList.toggle('on', +b.getAttribute('data-series-idx')===i);
+    });
+    const img = pacsEl('pacsImg'), miss = pacsEl('pacsMissing');
+    const multi = PACS.refs.length>1;
+    pacsEl('pacsPrev').disabled = !multi; pacsEl('pacsNext').disabled = !multi;
+    if (!PACS.refs.length){
+      pacsShowMissing('No images are on file for this study. The report is shown at right.');
+      pacsSetToolsEnabled(false); pacsCorner(null); return;
+    }
+    const info = refInfo(PACS.refs[i], PACS.patient, PACS.order);
+    PACS.isEkg = info.isEkg;
+    pacsResetView(true);
+    if (!info.src){ pacsShowMissing(info.missing||'Image unavailable'); pacsSetToolsEnabled(false); pacsCorner(info); return; }
+    miss.style.display = 'none';
+    img.style.display = 'block';
+    img.style.width = ''; img.style.height = '';
+    img.onload = function(){ pacsFit(); pacsApply(); };
+    img.src = info.src;
+    if (img.complete && img.naturalWidth){ pacsFit(); pacsApply(); }
+    pacsSetToolsEnabled(true);
+    pacsCorner(info);
+  }
+
+  function pacsSetToolsEnabled(on){
+    ['pacsZoomIn','pacsZoomOut','pacsFit','pacsReset'].forEach(function(id){ pacsEl(id).disabled = !on; });
+    const wl = on && !PACS.isEkg;
+    ['pacsBright','pacsContrast','pacsInvert'].forEach(function(id){ pacsEl(id).disabled = !wl; });
+  }
+
+  function pacsCorner(info){
+    const c = pacsEl('pacsCorner');
+    if (!info){ c.textContent=''; return; }
+    c.innerHTML = escapeHtml(PACS.patient.last+', '+PACS.patient.first)+'<br>'+escapeHtml(PACS.order.label)+'<br>'+
+      'Image '+(PACS.idx+1)+' of '+PACS.refs.length+' · '+escapeHtml(info.label)+'<br>'+
+      'Zoom '+Math.round(PACS.z*100)+'%'+(info.credit ? '<br><span class="pacs-credit">'+escapeHtml(info.credit)+'</span>' : '');
+  }
+
+  function pacsFit(){
+    const img = pacsEl('pacsImg'), vp = pacsEl('pacsViewport');
+    const nw = img.naturalWidth, nh = img.naturalHeight;
+    if (!nw || !nh) return;
+    const vw = vp.clientWidth-24, vh = vp.clientHeight-24;
+    const f = Math.min(vw/nw, vh/nh);
+    img.style.width = Math.max(1, Math.round(nw*f))+'px';
+    img.style.height = Math.max(1, Math.round(nh*f))+'px';
+  }
+
+  function pacsApply(){
+    const img = pacsEl('pacsImg');
+    img.style.transform = 'translate(-50%,-50%) translate('+PACS.tx+'px,'+PACS.ty+'px) scale('+PACS.z+')';
+    img.style.filter = PACS.isEkg ? 'none' : 'brightness('+PACS.bright+'%) contrast('+PACS.contrast+'%)'+(PACS.invert?' invert(1)':'');
+    pacsEl('pacsBright').value = PACS.bright;
+    pacsEl('pacsContrast').value = PACS.contrast;
+    pacsEl('pacsInvert').classList.toggle('on', PACS.invert);
+    const c = pacsEl('pacsCorner');
+    if (c && PACS.refs.length){ c.innerHTML = c.innerHTML.replace(/Zoom \d+%/, 'Zoom '+Math.round(PACS.z*100)+'%'); }
+  }
+
+  function pacsResetView(keepFilters){
+    PACS.z = 1; PACS.tx = 0; PACS.ty = 0;
+    if (!keepFilters){ PACS.bright = 100; PACS.contrast = 100; PACS.invert = false; }
+  }
+
+  function pacsZoom(k, cx, cy){
+    const nz = Math.max(0.25, Math.min(8, PACS.z*k));
+    const real = nz/PACS.z;
+    if (cx!==undefined){ PACS.tx = cx-(cx-PACS.tx)*real; PACS.ty = cy-(cy-PACS.ty)*real; }
+    else { PACS.tx *= real; PACS.ty *= real; }
+    PACS.z = nz; pacsApply();
+  }
+
+  function pacsApplyReport(){
+    pacsEl('pacsReport').classList.toggle('collapsed', !PACS.reportOpen);
+    pacsEl('pacsReportBtn').classList.toggle('on', PACS.reportOpen);
+    if (PACS.open && PACS.refs.length && pacsEl('pacsImg').naturalWidth){ pacsFit(); pacsApply(); }
+  }
+
+  function wirePacsViewer(){
+    const modal = pacsEl('pacsModal');
+    if (!modal) return;
+    pacsEl('pacsClose').addEventListener('click', closePacsViewer);
+    pacsEl('pacsPrev').addEventListener('click', function(){ if (PACS.refs.length>1) pacsShow((PACS.idx-1+PACS.refs.length)%PACS.refs.length); });
+    pacsEl('pacsNext').addEventListener('click', function(){ if (PACS.refs.length>1) pacsShow((PACS.idx+1)%PACS.refs.length); });
+    pacsEl('pacsZoomIn').addEventListener('click', function(){ pacsZoom(1.25); });
+    pacsEl('pacsZoomOut').addEventListener('click', function(){ pacsZoom(0.8); });
+    pacsEl('pacsFit').addEventListener('click', function(){ PACS.z=1; PACS.tx=0; PACS.ty=0; pacsFit(); pacsApply(); });
+    pacsEl('pacsReset').addEventListener('click', function(){ pacsResetView(false); pacsFit(); pacsApply(); });
+    pacsEl('pacsInvert').addEventListener('click', function(){ PACS.invert = !PACS.invert; pacsApply(); });
+    pacsEl('pacsBright').addEventListener('input', function(){ PACS.bright = +this.value; pacsApply(); });
+    pacsEl('pacsContrast').addEventListener('input', function(){ PACS.contrast = +this.value; pacsApply(); });
+    pacsEl('pacsReportBtn').addEventListener('click', function(){ PACS.reportOpen = !PACS.reportOpen; pacsApplyReport(); });
+    pacsEl('pacsSeries').addEventListener('click', function(e){
+      const b = e.target.closest('[data-series-idx]'); if (b) pacsShow(+b.getAttribute('data-series-idx'));
+    });
+    const vp = pacsEl('pacsViewport');
+    vp.addEventListener('wheel', function(e){
+      if (!PACS.refs.length) return;
+      e.preventDefault();
+      const r = vp.getBoundingClientRect();
+      pacsZoom(e.deltaY<0 ? 1.12 : 1/1.12, e.clientX-r.left-r.width/2, e.clientY-r.top-r.height/2);
+    }, { passive:false });
+    vp.addEventListener('pointerdown', function(e){
+      if (!PACS.refs.length) return;
+      PACS.drag = { x:e.clientX, y:e.clientY, tx:PACS.tx, ty:PACS.ty };
+      vp.classList.add('dragging');
+      if (vp.setPointerCapture) try{ vp.setPointerCapture(e.pointerId); }catch(err){}
+    });
+    vp.addEventListener('pointermove', function(e){
+      if (!PACS.drag) return;
+      PACS.tx = PACS.drag.tx + (e.clientX-PACS.drag.x);
+      PACS.ty = PACS.drag.ty + (e.clientY-PACS.drag.y);
+      pacsApply();
+    });
+    function endDrag(){ PACS.drag = null; vp.classList.remove('dragging'); }
+    vp.addEventListener('pointerup', endDrag);
+    vp.addEventListener('pointercancel', endDrag);
+    vp.addEventListener('dblclick', function(){ PACS.z=1; PACS.tx=0; PACS.ty=0; pacsApply(); });
+    document.addEventListener('keydown', function(e){
+      if (!PACS.open) return;
+      if (e.key==='Escape'){ closePacsViewer(); }
+      else if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+      else if (e.key==='ArrowRight'){ pacsEl('pacsNext').click(); }
+      else if (e.key==='ArrowLeft'){ pacsEl('pacsPrev').click(); }
+      else if (e.key==='+' || e.key==='='){ pacsZoom(1.25); }
+      else if (e.key==='-'){ pacsZoom(0.8); }
+      else if (e.key==='0'){ pacsEl('pacsReset').click(); }
+    });
+    window.addEventListener('resize', function(){ if (PACS.open && PACS.refs.length){ pacsFit(); pacsApply(); } });
+    // Any thumbnail, anywhere in the chart, opens the viewer.
+    document.addEventListener('click', function(e){
+      const t = e.target.closest && e.target.closest('[data-pacs-order]');
+      if (!t || !STATE.currentPatientId) return;
+      e.preventDefault(); e.stopPropagation();
+      openPacsViewer(STATE.currentPatientId, t.getAttribute('data-pacs-order'), +(t.getAttribute('data-pacs-idx')||0));
+    });
   }
 
   /* ---------------------------------------------------------------
@@ -987,7 +2003,7 @@
     homeMeds:['Metformin 1000 mg PO BID','Rosuvastatin 20 mg PO daily'],
     vitals:{temp:98.0,hr:92,bp:'146/90',rr:18,spo2:97,pain:6},
     labProfile:{troponin:0.85, bnp:210, ldl:142, hdl:38, tg:210},
-    imagingFindings:{ ekg:{findings:'Normal sinus rhythm. T-wave inversions in leads V2–V4, no ST-segment elevation. No prior EKG available for comparison.', impression:'T-wave inversions in the anterior leads without ST elevation; correlate with troponin trend, concerning for NSTEMI.'} },
+    imagingFindings:{ ekg:{tracing:{pattern:'antTwi'}, findings:'Normal sinus rhythm. T-wave inversions in leads V2–V4, no ST-segment elevation. No prior EKG available for comparison.', impression:'T-wave inversions in the anterior leads without ST elevation; correlate with troponin trend, concerning for NSTEMI.'} },
     seedHP:{ cc:'Substernal chest pressure radiating to the left arm, 3 hours.',
       hpi:'58-year-old woman with hyperlipidemia and type 2 diabetes presents with 3 hours of substernal chest pressure radiating to the left arm, associated with diaphoresis and nausea, that began at rest while watching television. No relief with rest.',
       pmh:'Hyperlipidemia; type 2 diabetes mellitus.', psh:'None.', meds:'Metformin 1000 mg BID; rosuvastatin 20 mg daily.', allergies:'NKDA.',
@@ -1079,7 +2095,7 @@
     homeMeds:['Hydrochlorothiazide 25 mg PO daily','Tamsulosin 0.4 mg PO daily'],
     vitals:{temp:98.1,hr:64,bp:'128/76',rr:16,spo2:98,pain:0},
     labProfile:{troponin:0.01},
-    imagingFindings:{ ekg:{findings:'First-degree AV block (PR interval 240 ms). Normal axis. No ST-T wave abnormality.', impression:'First-degree AV block; otherwise unremarkable EKG.'},
+    imagingFindings:{ ekg:{tracing:{pattern:'avb1', pr:0.24}, findings:'First-degree AV block (PR interval 240 ms). Normal axis. No ST-T wave abnormality.', impression:'First-degree AV block; otherwise unremarkable EKG.'},
       tte:{findings:'Mild concentric left ventricular hypertrophy. Ejection fraction estimated at 55%. No significant valvular stenosis or regurgitation.', impression:'Mild LVH with preserved ejection fraction; no significant structural abnormality to explain syncope.'} },
     seedHP:{ cc:'Syncopal episode this morning.',
       hpi:'72-year-old man with hypertension and BPH presents after a witnessed syncopal episode this morning while standing up quickly from bed, with rapid return to baseline mental status, no seizure activity, tongue biting, or incontinence. Reports feeling lightheaded briefly beforehand. No chest pain or palpitations preceding the event.',
@@ -1133,7 +2149,7 @@
     homeMeds:['Sevelamer 800 mg PO with meals','Amlodipine 10 mg PO daily'],
     vitals:{temp:97.9,hr:58,bp:'168/94',rr:22,spo2:95,pain:2},
     labProfile:{k:6.8, cr:6.4, bun:88, hco3:16, na:134},
-    imagingFindings:{ ekg:{findings:'Peaked T waves in the precordial leads with mild QRS widening; no clear P waves visible.', impression:'EKG changes consistent with significant hyperkalemia.'} },
+    imagingFindings:{ ekg:{tracing:{pattern:'hyperkSevere'}, findings:'Peaked T waves in the precordial leads with mild QRS widening; no clear P waves visible.', impression:'EKG changes consistent with significant hyperkalemia.'} },
     seedHP:{ cc:'Generalized weakness and nausea for 2 days, missed the last two hemodialysis sessions.',
       hpi:'68-year-old woman with end-stage renal disease on hemodialysis (usual schedule Monday/Wednesday/Friday) presents with 2 days of generalized weakness, nausea, and decreased appetite. Missed her last two scheduled dialysis sessions due to transportation problems. No chest pain, though reports occasional palpitations today.',
       pmh:'End-stage renal disease on hemodialysis (3x/week, AV fistula, left arm); hypertension.', psh:'AV fistula creation, left arm.',
@@ -1195,7 +2211,7 @@
       ast:12, alt:15, alkphos:52, tbili:0.5, albumin:3.8, tprotein:6.0,
       troponin:0.02, bnp:25, tsh:3.0, ft4:1.2, mg:1.7 },
     imagingFindings:{
-      ekg:{ findings:'Progressive prolongation of the PR interval over several consecutive beats, culminating in a nonconducted P wave (dropped QRS) in a repeating group-beating pattern, best appreciated on the lead II rhythm strip. Underlying atrial rate approximately 75/min; ventricular rate slower and irregular, averaging in the 40s. QRS complexes are narrow (<120 ms) when conducted. No acute ST-segment or T-wave changes.',
+      ekg:{ tracing:{pattern:'wenckebach', rate:72, ratio:3}, findings:'Progressive prolongation of the PR interval over several consecutive beats, culminating in a nonconducted P wave (dropped QRS) in a repeating group-beating pattern, best appreciated on the lead II rhythm strip. Underlying atrial rate approximately 75/min; ventricular rate slower and irregular, averaging in the 40s. QRS complexes are narrow (<120 ms) when conducted. No acute ST-segment or T-wave changes.',
         impression:'Second-degree AV block, Mobitz Type I (Wenckebach). No evidence of acute ischemia.' },
       tte:{ findings:'Left ventricle is normal in size with mildly reduced systolic function, estimated LVEF 50%. Mild akinesis of the basal and mid-inferior walls and inferomedial segments. Right ventricle is mildly dilated with mild hypokinesis, suggestive of prior infarct. Mitral valve demonstrates mild-to-moderate regurgitation. No pericardial effusion.',
         impression:'Mildly reduced LVEF (50%) with a regional wall motion abnormality in the inferior distribution, consistent with prior inferior myocardial infarction (RCA territory). Mild-to-moderate mitral regurgitation.' }
@@ -1235,7 +2251,7 @@
       urna:8, urcr:148, urosm:580, fena:0.15, ualb:185, uacrval:125},
     imagingFindings:{
       cxr:{findings:'Mild pulmonary vascular congestion. No focal consolidation or pleural effusion. Heart size mildly enlarged, cardiothoracic ratio 0.55. No pneumothorax.', impression:'Mild pulmonary vascular congestion with mild cardiomegaly, consistent with volume overload.'},
-      ekg:{findings:'Normal sinus rhythm at 92 bpm. Left ventricular hypertrophy (Sokolow-Lyon criteria: 38 mm). Left atrial enlargement. Normal intervals. Peaked precordial T waves. No ST-segment or T-wave changes suggestive of acute ischemia.', impression:'Left ventricular hypertrophy and left atrial enlargement consistent with chronic hypertension; peaked T waves concerning for hyperkalemia. No acute ischemic changes.'},
+      ekg:{tracing:{pattern:'lvhLaePeaked', rate:92}, findings:'Normal sinus rhythm at 92 bpm. Left ventricular hypertrophy (Sokolow-Lyon criteria: 38 mm). Left atrial enlargement. Normal intervals. Peaked precordial T waves. No ST-segment or T-wave changes suggestive of acute ischemia.', impression:'Left ventricular hypertrophy and left atrial enlargement consistent with chronic hypertension; peaked T waves concerning for hyperkalemia. No acute ischemic changes.'},
       usRenal:{findings:'Bilateral kidneys normal in size (right 11.2 cm, left 11.5 cm) with increased cortical echogenicity bilaterally, suggesting chronic parenchymal disease consistent with diabetic and/or hypertensive nephropathy. No hydronephrosis or hydroureter. No renal calculi identified. Bladder decompressed with Foley catheter in place.', impression:'No evidence of obstructive uropathy. Increased cortical echogenicity suggests underlying chronic medical renal disease; excludes obstruction as a contributing cause of AKI.'}
     },
     seedHP:{ cc:'Markedly decreased urine output and bilateral leg swelling for 3 days.',
@@ -1723,6 +2739,7 @@
         impression: "Segond fracture of the lateral tibial rim — pathognomonic for ACL tear. Moderate soft tissue swelling consistent with hemarthrosis. No tibial plateau fracture. MRI right knee strongly recommended."
       },
       ekg: {
+        tracing: { pattern: "normal", rate: 96, pr: 0.16 },
         findings: "Sinus tachycardia at 96 bpm. Normal axis. Normal PR interval (160 ms). Normal QRS duration. No ST-T wave changes. No prior EKG available for comparison.",
         impression: "Sinus tachycardia. No acute ischemic changes. Clinical context: pain-mediated sympathetic activation in setting of acute musculoskeletal injury."
       }
@@ -2238,7 +3255,11 @@
       return { kind:'text', text: built.text };
     }
     if (order.category==='imaging'){
-      return { kind:'text', text: buildImagingReportText(patient, order.itemId, clinicianName) };
+      const plan = resolveImagingPlan(patient, order.itemId);
+      const res = { kind:'text', text: buildImagingReportText(patient, order.itemId, clinicianName, plan) };
+      const refs = planToRefs(plan);
+      if (refs.length) res.images = refs;
+      return res;
     }
     if (order.category==='procedure'){
       return { kind:'text', text: buildProcedureNoteText(patient, order.itemId, clinicianName) };
@@ -2317,6 +3338,9 @@
       saveStoredState();
       if (changedCurrentPatient && STATE.currentTab==='orders'){
         renderOrdersPanel(PATIENT_BY_ID[STATE.currentPatientId]);
+      }
+      if (changedCurrentPatient && STATE.currentTab==='imaging' && panelImaging){
+        renderImagingPanel(PATIENT_BY_ID[STATE.currentPatientId]);
       }
       if (document.getElementById('viewList').classList.contains('active')) renderPatientList();
     }
@@ -3055,6 +4079,7 @@
   const panelMedications  = document.getElementById('panelMedications');
   const panelVitals       = document.getElementById('panelVitals');
   const panelIO           = document.getElementById('panelIO');
+  const panelImaging      = document.getElementById('panelImaging');
   const panelFacilitator  = document.getElementById('panelFacilitator');
 
   function showView(id){
@@ -3703,6 +4728,10 @@
           );
         } else {
           doc.para(o.result.text || '', {size:9});
+          if (o.category==='imaging' && o.result.images && o.result.images.length){
+            const labels = o.result.images.map(function(ref){ return refInfo(ref, p, o).label; });
+            doc.para('Images on file ('+labels.length+'): '+labels.join(', ')+' — viewable in the EMR image viewer.', {size:8.6, color:'#4d5a66'});
+          }
         }
       });
     }
@@ -3920,6 +4949,7 @@
     panelMedications.classList.toggle('active', tab==='medications');
     panelVitals.classList.toggle('active',      tab==='vitals');
     panelIO.classList.toggle('active',          tab==='io');
+    if (panelImaging) panelImaging.classList.toggle('active', tab==='imaging');
     panelFacilitator.classList.toggle('active', tab==='facilitator');
     const p = PATIENT_BY_ID[STATE.currentPatientId];
     if (!p) return;
@@ -3929,6 +4959,7 @@
     if (tab==='medications') renderMedicationsPanel(p);
     if (tab==='vitals')      renderVitalsPanel(p);
     if (tab==='io')          renderIOPanel(p);
+    if (tab==='imaging' && panelImaging) renderImagingPanel(p);
     if (tab==='facilitator') renderFacilitatorPanel(p);
   }
   tabBtns.forEach(function(b){ b.addEventListener('click', function(){ setActiveTab(b.getAttribute('data-tab')); }); });
@@ -4319,7 +5350,9 @@
   function orderResultBodyHtml(order){
     if (!order.result) return '';
     if (order.result.kind==='numeric') return '<div class="order-result">'+renderLabLinesHtml(order.result.lines)+'</div>';
-    return '<div class="order-result">'+escapeHtml(order.result.text)+'</div>';
+    const thumbs = (order.category==='imaging' && order.result.images && order.result.images.length)
+      ? imageThumbsHtml(order, PATIENT_BY_ID[STATE.currentPatientId] || {}) : '';
+    return '<div class="order-result">'+escapeHtml(order.result.text)+'</div>'+thumbs;
   }
 
   /* ---------------------------------------------------------------
@@ -5227,6 +6260,177 @@
     return html;
   }
 
+
+  /* ---------------------------------------------------------------
+     RENDER: Imaging tab — every imaging study on the chart (current
+     encounter and outside records), newest first, with thumbnails.
+  --------------------------------------------------------------- */
+  function renderImagingPanel(p){
+    const list = (STATE.orders[p.id]||[]).filter(function(o){ return o.category==='imaging'; })
+      .slice().sort(function(a,b){ return (b.resultAt||b.orderedAt)-(a.resultAt||a.orderedAt); });
+    if (!list.length){
+      panelImaging.innerHTML = '<div class="card"><h3>Imaging Studies</h3><div class="empty-state">No imaging on file. Order a study from Orders &amp; Results; it will appear here when it results.</div></div>';
+      return;
+    }
+    const rows = list.map(function(o){
+      const resulted = o.status==='resulted' && o.result;
+      const refs = (resulted && o.result.images) || [];
+      const status = resulted
+        ? '<span class="order-status resulted">'+(o.historical?'Outside':'Resulted')+'</span>'
+        : '<span class="order-status pending"><span class="pulse-dot"></span>Pending</span>';
+      const imgs = !resulted ? '<span class="img-study-note">Images will appear when the study results.</span>'
+        : (refs.length ? imageThumbsHtml(o, p) : '<span class="img-study-note">Report only — no images on file.</span>');
+      const btn = resulted
+        ? '<button type="button" class="btn-secondary img-study-open" data-pacs-order="'+o.id+'" data-pacs-idx="0">'+(refs.length?'Open viewer':'View report')+'</button>'
+        : '';
+      return '<div class="img-study">'+
+        '<div class="img-study-meta">'+
+          '<div class="img-study-label">'+escapeHtml(o.label)+'</div>'+
+          '<div class="img-study-sub">'+fmtDateTime(resulted ? o.resultAt : o.orderedAt)+'</div>'+
+          '<div class="img-study-sub">'+escapeHtml(o.orderedBy||'—')+'</div>'+
+          '<div class="img-study-status">'+status+'</div>'+
+        '</div>'+
+        '<div class="img-study-images">'+imgs+'</div>'+
+        '<div class="img-study-act">'+btn+'</div>'+
+      '</div>';
+    }).join('');
+    panelImaging.innerHTML = '<div class="card"><h3>Imaging Studies ('+list.length+')</h3>'+
+      '<p class="img-study-hint">Click any image to open it in the viewer (zoom with the mouse wheel, drag to pan, arrow keys to page through a series).</p>'+
+      rows+'</div>';
+  }
+
+  /* ---------------------------------------------------------------
+     Facilitator Panel — per-stage imaging. Chosen images, an optional
+     EKG pattern, and optional report text apply the next time a student
+     orders that study while this stage is active.
+  --------------------------------------------------------------- */
+  let facImgShowAll = false;
+
+  function facImgTileHtml(id, item, checked, typeId){
+    const tags = (item.tags||[]);
+    const matches = tags.indexOf(typeId)>=0 || tags.indexOf('local')>=0;
+    return '<label class="facimg-tile'+(matches?'':' facimg-other')+(checked?' checked':'')+'">'+
+      '<input type="checkbox" data-img-id="'+escapeHtml(id)+'"'+(checked?' checked':'')+'>'+
+      '<span class="facimg-frame">'+(item.src ? '<img class="facimg-img" src="'+escapeHtml(item.src)+'" alt="" loading="lazy">' : '<span class="img-missing">No file</span>')+'</span>'+
+      '<span class="facimg-cap"><b>'+escapeHtml(id)+'</b>'+escapeHtml(item.label||'')+(tags.length?'<i>'+escapeHtml(tags.join(', '))+'</i>':'')+'</span>'+
+    '</label>';
+  }
+
+  function ekgPatternOptionsHtml(selected){
+    const E = ekgEngine();
+    if (!E) return '<option value="">(EKG generator not loaded)</option>';
+    const pats = E.patterns();
+    return '<option value="">Use this patient’s default tracing</option>'+
+      E.groups().map(function(g){
+        return '<optgroup label="'+escapeHtml(g)+'">'+pats.filter(function(x){ return x.group===g; }).map(function(x){
+          return '<option value="'+x.id+'"'+(x.id===selected?' selected':'')+'>'+escapeHtml(x.name)+' ('+x.rate[0]+'–'+x.rate[1]+'/min)</option>';
+        }).join('')+'</optgroup>';
+      }).join('');
+  }
+
+  function renderImagingStageCardHtml(p, stage){
+    const si = stage.imaging || {};
+    const libIds = Object.keys(IMG_LIB).concat(Object.keys(LOCAL_IMAGES));
+    const blocks = Object.keys(IMAGING_TYPES).map(function(typeId){
+      const t = IMAGING_TYPES[typeId], cur = si[typeId] || {};
+      const chosen = cur.images || [];
+      // Chosen images first (in their saved order), then the rest of the library.
+      const order = chosen.filter(function(id){ return libIds.indexOf(id)<0; }).concat(libIds);
+      const sorted = chosen.filter(function(id){ return order.indexOf(id)>=0; })
+        .concat(order.filter(function(id){ return chosen.indexOf(id)<0; }));
+      const tiles = sorted.map(function(id){
+        const item = imgLookup(id) || { src:null, label:'(missing from library)', tags:[typeId] };
+        return facImgTileHtml(id, item, chosen.indexOf(id)>=0, typeId);
+      }).join('');
+      const tagged = sorted.filter(function(id){ const it=imgLookup(id); return chosen.indexOf(id)>=0 || (it && ((it.tags||[]).indexOf(typeId)>=0 || (it.tags||[]).indexOf('local')>=0)); }).length;
+      const summary = [];
+      if (chosen.length) summary.push(chosen.length+' image'+(chosen.length>1?'s':''));
+      if (cur.tracing && cur.tracing.pattern) summary.push(ekgEngine() ? ekgEngine().name(cur.tracing.pattern) : cur.tracing.pattern);
+      if (cur.findings || cur.impression) summary.push('custom report');
+      const ekgRow = typeId==='ekg'
+        ? '<div class="field-row"><div class="field"><label>Generated tracing</label><select data-ekg-pattern>'+ekgPatternOptionsHtml(cur.tracing && cur.tracing.pattern)+'</select></div>'+
+          '<div class="field"><label>Rate (/min, blank = admission HR)</label><input type="number" min="20" max="250" data-ekg-rate value="'+escapeHtml(String((cur.tracing && cur.tracing.rate) || ''))+'"></div></div>'+
+          '<p class="facimg-help">Pick a pattern to change the tracing for this stage. Leave the report fields blank to get a matching computer read. Checking a library image below replaces the generated tracing with that image.</p>'
+        : '';
+      return '<details class="order-group facimg-block" data-img-type="'+typeId+'"'+(summary.length?' open':'')+'>'+
+        '<summary>'+escapeHtml(t.label)+(summary.length?' <span class="chip attn">'+escapeHtml(summary.join(' · '))+'</span>':'')+'</summary>'+
+        '<div class="facimg-body">'+ekgRow+
+          '<div class="facimg-grid">'+(tiles || '')+'</div>'+
+          (tagged ? '' : '<p class="facimg-empty">No library images tagged “'+typeId+'” yet. Add them in imaging-library.js, tick “Show every library image”, or load one from this computer.</p>')+
+          '<div class="field-row">'+
+            '<div class="field"><label>Findings (optional)</label><textarea rows="3" data-img-findings placeholder="blank = this patient’s default report">'+escapeHtml(cur.findings||'')+'</textarea></div>'+
+            '<div class="field"><label>Impression (optional)</label><textarea rows="3" data-img-impression placeholder="blank = this patient’s default report">'+escapeHtml(cur.impression||'')+'</textarea></div>'+
+          '</div>'+
+        '</div></details>';
+    }).join('');
+    return '<div class="card'+(facImgShowAll?' facimg-showall':'')+'" id="facImagingCard"><h3>Imaging — '+escapeHtml(stage.label)+'</h3>'+
+      '<p style="font-size:12px;color:var(--ink-dim);margin-top:0;">Choose the images (and, optionally, the report) a student receives when they order each study while this stage is active. Patient ID for <code>imaging-library.js</code>: <b>'+escapeHtml(p.id)+'</b>. Library images: '+Object.keys(IMG_LIB).length+'.</p>'+
+      '<div class="facimg-toolbar">'+
+        '<label class="facimg-toggle"><input type="checkbox" id="facImgShowAll"'+(facImgShowAll?' checked':'')+'> Show every library image under each study</label>'+
+        '<label class="btn-secondary facimg-load">Load image from this computer…<input type="file" accept="image/*" id="facImgLocal" multiple hidden></label>'+
+        '<span class="facimg-help">Loaded images last until this browser tab is closed.</span>'+
+      '</div>'+
+      '<div class="order-groups">'+blocks+'</div>'+
+      '<div class="order-submit-row"><button class="btn-primary" id="saveStageImagingBtn" type="button">Save Imaging for This Stage</button></div>'+
+    '</div>';
+  }
+
+  function wireImagingStageCard(p){
+    const card = document.getElementById('facImagingCard');
+    if (!card) return;
+    document.getElementById('facImgShowAll').addEventListener('change', function(){
+      facImgShowAll = this.checked;
+      card.classList.toggle('facimg-showall', facImgShowAll);
+    });
+    card.addEventListener('change', function(e){
+      const cb = e.target;
+      if (cb && cb.matches && cb.matches('input[data-img-id]')) cb.closest('.facimg-tile').classList.toggle('checked', cb.checked);
+    });
+    document.getElementById('facImgLocal').addEventListener('change', function(){
+      const files = Array.prototype.slice.call(this.files||[]);
+      files.forEach(function(f){
+        if (!/^image\//.test(f.type)) return;
+        const id = uid('local');
+        let src = null;
+        try{ src = URL.createObjectURL(f); }catch(err){ return; }
+        LOCAL_IMAGES[id] = { src:src, label:f.name, tags:['local'], credit:'Loaded from this computer (session only)' };
+        Array.prototype.forEach.call(card.querySelectorAll('.facimg-block'), function(block){
+          const grid = block.querySelector('.facimg-grid');
+          grid.insertAdjacentHTML('afterbegin', facImgTileHtml(id, LOCAL_IMAGES[id], false, block.getAttribute('data-img-type')));
+          const empty = block.querySelector('.facimg-empty'); if (empty) empty.remove();
+        });
+      });
+      this.value = '';
+    });
+    document.getElementById('saveStageImagingBtn').addEventListener('click', function(){
+      const stage = STATE.labOverrides[p.id].stages.find(function(s){ return s.id===facilitatorEditingStageId; });
+      const out = {};
+      Array.prototype.forEach.call(card.querySelectorAll('.facimg-block'), function(block){
+        const typeId = block.getAttribute('data-img-type');
+        const entry = {};
+        const ids = Array.prototype.filter.call(block.querySelectorAll('input[data-img-id]'), function(cb){ return cb.checked; })
+          .map(function(cb){ return cb.getAttribute('data-img-id'); });
+        if (ids.length) entry.images = ids;
+        const pat = block.querySelector('[data-ekg-pattern]');
+        if (pat && pat.value){
+          entry.tracing = { pattern: pat.value };
+          const rate = parseFloat(block.querySelector('[data-ekg-rate]').value);
+          if (!isNaN(rate) && rate>0) entry.tracing.rate = rate;
+        }
+        const f = block.querySelector('[data-img-findings]').value.trim();
+        const im = block.querySelector('[data-img-impression]').value.trim();
+        if (f) entry.findings = f;
+        if (im) entry.impression = im;
+        if (Object.keys(entry).length) out[typeId] = entry;
+      });
+      stage.imaging = out;
+      saveStoredState();
+      renderFacilitatorPanel(p);
+      const saved = document.getElementById('facImagingCard');
+      if (saved && saved.scrollIntoView) saved.scrollIntoView({block:'start'});
+    });
+  }
+
   let facilitatorEditingStageId = null;
 
   function renderFacilitatorPanel(p){
@@ -5247,7 +6451,7 @@
 
     panelFacilitator.innerHTML =
       '<div class="disclaimer" style="background:var(--amber-pale);border-color:#f0dcb0;color:#6b4a0a;">'+
-        '<b>Facilitator use only.</b> Configure the intended lab results for each stage of this unfolding case here, then mark a stage \u201cActive\u201d to reveal it the next time a student orders that test. Already-resulted orders are never changed retroactively. Students generally should not need this tab.'+
+        '<b>Facilitator use only.</b> Configure the intended lab and imaging results for each stage of this unfolding case here, then mark a stage \u201cActive\u201d to reveal it the next time a student orders that test. Already-resulted orders are never changed retroactively. Students generally should not need this tab.'+
       '</div>'+
       '<div class="card"><h3>Case Stages</h3>'+
         '<div class="stage-strip">'+chipsHtml+'<button class="stage-chip stage-add" id="addStageBtn" type="button">+ Add Stage</button></div>'+
@@ -5260,8 +6464,9 @@
       '<div class="card"><h3>Intended Values \u2014 '+escapeHtml(editingStage.label)+'</h3>'+
         '<p style="font-size:12px;color:var(--ink-dim);margin-top:0;">Leave a field blank to fall back to this patient\u2019s baseline/default value. Values here apply the next time a student orders that test while this stage is active \u2014 orders already placed and resulted are untouched.</p>'+
         '<div class="order-groups">'+renderLabOverrideFormHtml(editingStage)+'</div>'+
-        '<div class="order-submit-row"><button class="btn-primary" id="saveStageValuesBtn" type="button">Save Changes to This Stage</button></div>'+
-      '</div>';
+        '<div class="order-submit-row"><button class="btn-primary" id="saveStageValuesBtn" type="button">Save Lab Values for This Stage</button></div>'+
+      '</div>'+
+      renderImagingStageCardHtml(p, editingStage);
 
     Array.prototype.forEach.call(panelFacilitator.querySelectorAll('.stage-chip[data-stage-id]'), function(btn){
       btn.addEventListener('click', function(e){
@@ -5321,6 +6526,7 @@
       saveStoredState();
       renderFacilitatorPanel(p);
     });
+    wireImagingStageCard(p);
   }
 
   /* ---------------------------------------------------------------
@@ -5368,6 +6574,7 @@
      wrapped in startApp() and only run once PATIENTS is actually
      populated — identical behavior, just deferred until data is ready. */
   function startApp(){
+    wirePacsViewer();
     initState();
     renderPatientList();
     setInterval(tickOrders, 1000);
@@ -5378,4 +6585,4 @@
     startApp();
   });
 
-})();
+})();

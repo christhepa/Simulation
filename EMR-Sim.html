@@ -116,6 +116,7 @@
           <button class="tab-btn active" data-tab="overview">Summary</button>
           <button class="tab-btn" data-tab="notes">Notes</button>
           <button class="tab-btn" data-tab="orders">Orders &amp; Results</button>
+          <button class="tab-btn" data-tab="imaging">Imaging</button>
           <button class="tab-btn" data-tab="medications">Medications</button>
           <button class="tab-btn" data-tab="vitals">Vitals</button>
           <button class="tab-btn" data-tab="io">I&amp;O</button>
@@ -125,6 +126,7 @@
           <div class="tab-panel active" id="panelOverview"></div>
           <div class="tab-panel" id="panelNotes"></div>
           <div class="tab-panel" id="panelOrders"></div>
+          <div class="tab-panel" id="panelImaging"></div>
           <div class="tab-panel" id="panelMedications"></div>
           <div class="tab-panel" id="panelVitals"></div>
           <div class="tab-panel" id="panelIO"></div>
@@ -206,15 +208,57 @@
         <li>Order entry for common labs, imaging studies, bedside/invasive procedures, and medications — including a free-text custom medication order and a basic teaching-oriented allergy-alert check — with a simulated pending → resulted/active lifecycle</li>
         <li>Documentation tools for Progress Notes, History &amp; Physical notes, Consultations, and Discharge Summaries</li>
         <li>An "+ Add Patient" tool for instructors or students to author additional cases, either through a guided form or by importing a JSON case file</li>
-        <li>A per-patient "Facilitator Panel" for pre-authoring the intended lab results of a progressively unfolding case across multiple stages, and revealing each stage on cue</li>
+        <li>A per-patient "Facilitator Panel" for pre-authoring the intended lab and imaging results of a progressively unfolding case across multiple stages, and revealing each stage on cue</li>
+        <li>An Imaging tab and image viewer: resulted studies show their images (loaded from the local <code>images/</code> folder via <code>imaging-library.js</code>), and every 12-lead EKG is a computer-generated tracing matched to the case</li>
       </ul>
       <p>All data is stored only in this browser's local storage. Nothing is sent to a server, and nothing here should ever be substituted for a real medical record system or used with real patient information. Use <b>Reset course data</b> (top right) to wipe all student-entered notes and orders and restore every chart to its original seeded state.</p>
     </div>
   </div>
 </div>
 
+<!-- Image viewer (PACS-lite) -->
+<div class="pacs-overlay" id="pacsModal" aria-hidden="true">
+  <div class="pacs-shell" role="dialog" aria-modal="true" aria-labelledby="pacsTitle">
+    <div class="pacs-top">
+      <div class="pacs-head">
+        <div class="pacs-title" id="pacsTitle">Study</div>
+        <div class="pacs-sub" id="pacsSub"></div>
+      </div>
+      <button class="pacs-btn" id="pacsClose" type="button">Close &#10005;</button>
+    </div>
+    <div class="pacs-tools">
+      <button class="pacs-btn" id="pacsPrev" type="button" title="Previous image (&larr;)">&#9664; Prev</button>
+      <button class="pacs-btn" id="pacsNext" type="button" title="Next image (&rarr;)">Next &#9654;</button>
+      <span class="pacs-sep"></span>
+      <button class="pacs-btn" id="pacsZoomOut" type="button" title="Zoom out (&minus;)">&minus;</button>
+      <button class="pacs-btn" id="pacsZoomIn" type="button" title="Zoom in (+)">+</button>
+      <button class="pacs-btn" id="pacsFit" type="button" title="Fit to window">Fit</button>
+      <span class="pacs-sep"></span>
+      <label class="pacs-slider">Brightness <input type="range" id="pacsBright" min="40" max="200" value="100"></label>
+      <label class="pacs-slider">Contrast <input type="range" id="pacsContrast" min="40" max="250" value="100"></label>
+      <button class="pacs-btn" id="pacsInvert" type="button" title="Invert grayscale">Invert</button>
+      <button class="pacs-btn" id="pacsReset" type="button" title="Reset view (0)">Reset</button>
+      <span class="pacs-spacer"></span>
+      <button class="pacs-btn on" id="pacsReportBtn" type="button">Report</button>
+    </div>
+    <div class="pacs-body">
+      <div class="pacs-series" id="pacsSeries"></div>
+      <div class="pacs-viewport" id="pacsViewport">
+        <img id="pacsImg" alt="" draggable="false">
+        <div class="pacs-missing" id="pacsMissing"></div>
+        <div class="pacs-corner" id="pacsCorner"></div>
+      </div>
+      <aside class="pacs-report" id="pacsReport">
+        <div class="pacs-report-head">Report</div>
+        <div class="pacs-report-text" id="pacsReportText"></div>
+      </aside>
+    </div>
+  </div>
+</div>
+
 </div><!-- /appMain -->
 
+<script src="imaging-library.js"></script>
 <script src="app.js"></script>
 <script>
 (function(){
