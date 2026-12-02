@@ -5312,25 +5312,35 @@ window.EKGEngine = {
     }).join('');
   }
 
-  /* Order picker: one dropdown per order domain, categories rendered as
-     <optgroup> so the catalog stays organized while the control stays compact. */
+  /* Order picker: one checklist per order domain. Categories render as
+     collapsible groups so the catalog stays organized and compact, and any
+     number of items can be checked and added to the order list at once. */
   function renderOrderSelectHtml(groups, prefix, fieldLabel, placeholder){
-    const optionsHtml = groups.map(function(g){
-      return '<optgroup label="'+escapeHtml(g.category)+'">'+
-        g.items.map(function(it){
-          return '<option value="'+escapeHtml(it.id)+'">'+escapeHtml(it.label)+'</option>';
-        }).join('')+
-        '</optgroup>';
-    }).join('');
-    return '<div class="order-picker">'+
-        '<div class="order-picker-field">'+
-          '<label for="sel_'+prefix+'">'+escapeHtml(fieldLabel)+'</label>'+
-          '<select class="order-select" id="sel_'+prefix+'" data-prefix="'+prefix+'">'+
-            '<option value="">'+escapeHtml(placeholder)+'</option>'+
-            optionsHtml+
-          '</select>'+
+    const groupsHtml = groups.map(function(g, gi){
+      return '<details class="order-check-group">'+
+        '<summary><span class="ocg-name">'+escapeHtml(g.category)+'</span>'+
+          '<span class="ocg-count" data-group-count="'+prefix+'_'+gi+'"></span></summary>'+
+        '<div class="order-check-items">'+
+          g.items.map(function(it){
+            const cid = 'chk_'+prefix+'_'+escapeHtml(it.id);
+            return '<label class="order-check-item" for="'+cid+'">'+
+              '<input type="checkbox" class="order-check" id="'+cid+'" data-prefix="'+prefix+'" data-group="'+prefix+'_'+gi+'" value="'+escapeHtml(it.id)+'">'+
+              '<span>'+escapeHtml(it.label)+'</span></label>';
+          }).join('')+
         '</div>'+
-        '<button class="btn-secondary order-add-btn" type="button" data-add="'+prefix+'" disabled>Add to Order List</button>'+
+      '</details>';
+    }).join('');
+    return '<div class="order-picker order-picker-multi">'+
+        '<div class="order-picker-field">'+
+          '<div class="order-picker-label" id="lbl_'+prefix+'">'+escapeHtml(fieldLabel)+' <span class="order-picker-sub">— check all that apply</span></div>'+
+          '<div class="order-checklist" role="group" aria-labelledby="lbl_'+prefix+'" id="sel_'+prefix+'" data-prefix="'+prefix+'">'+
+            groupsHtml+
+          '</div>'+
+        '</div>'+
+        '<div class="order-picker-actions">'+
+          '<button class="btn-secondary order-clear-btn" type="button" data-clear="'+prefix+'" disabled>Clear</button>'+
+          '<button class="btn-secondary order-add-btn" type="button" data-add="'+prefix+'" disabled>Add Selected to Order List</button>'+
+        '</div>'+
       '</div>'+
       '<div class="order-picker-hint" id="hint_'+prefix+'"></div>';
   }
@@ -5345,7 +5355,7 @@ window.EKGEngine = {
 
   function renderOrderCartHtml(patientId){
     const cart = getOrderCart(patientId);
-    if (!cart.length) return '<div class="order-cart-empty">No orders staged yet. Choose items from the dropdowns above, then sign them below.</div>';
+    if (!cart.length) return '<div class="order-cart-empty">No orders staged yet. Check one or more items above and add them to the list, then sign them below.</div>';
     return cart.map(function(entry, i){
       return '<div class="order-cart-item">'+
         '<span class="order-cart-domain">'+escapeHtml(ORDER_DOMAIN_LABEL[entry.domain]||entry.domain)+'</span>'+
@@ -5451,30 +5461,54 @@ window.EKGEngine = {
       placeBtn.disabled = cart.length===0;
     }
 
-    Array.prototype.slice.call(panelOrders.querySelectorAll('.order-select')).forEach(function(sel){
-      const prefix = sel.getAttribute('data-prefix');
+    Array.prototype.slice.call(panelOrders.querySelectorAll('.order-checklist')).forEach(function(list){
+      const prefix = list.getAttribute('data-prefix');
       const addBtn = panelOrders.querySelector('[data-add="'+prefix+'"]');
-      sel.addEventListener('change', function(){
-        addBtn.disabled = !sel.value;
+      const clearBtn = panelOrders.querySelector('[data-clear="'+prefix+'"]');
+      const boxes = Array.prototype.slice.call(list.querySelectorAll('.order-check'));
+
+      function checkedBoxes(){ return boxes.filter(function(b){ return b.checked; }); }
+      function refreshPicker(){
+        const n = checkedBoxes().length;
+        addBtn.disabled = n===0;
+        clearBtn.disabled = n===0;
+        addBtn.textContent = n>0 ? 'Add '+n+' Selected to Order List' : 'Add Selected to Order List';
+        Array.prototype.slice.call(list.querySelectorAll('[data-group-count]')).forEach(function(badge){
+          const gid = badge.getAttribute('data-group-count');
+          const c = boxes.filter(function(b){ return b.checked && b.getAttribute('data-group')===gid; }).length;
+          badge.textContent = c ? c+' selected' : '';
+        });
+      }
+      boxes.forEach(function(b){
+        b.addEventListener('change', function(){ setHint(prefix, ''); refreshPicker(); });
+      });
+      clearBtn.addEventListener('click', function(){
+        boxes.forEach(function(b){ b.checked = false; });
         setHint(prefix, '');
+        refreshPicker();
       });
       addBtn.addEventListener('click', function(){
-        const id = sel.value;
-        if (!id) return;
-        const item = findCatalogItem(prefix, id);
-        if (!item) return;
         const cart = getOrderCart(p.id);
-        const dup = cart.some(function(e){ return e.domain===prefix && e.itemId===id; });
-        if (dup){
-          setHint(prefix, item.label+' is already on the pending order list.', true);
-          return;
-        }
-        cart.push({ domain:prefix, itemId:item.id, label:item.label, medData:null });
-        sel.value = '';
-        addBtn.disabled = true;
-        setHint(prefix, 'Added: '+item.label);
+        const added = [], dups = [];
+        checkedBoxes().forEach(function(b){
+          const item = findCatalogItem(prefix, b.value);
+          if (!item) return;
+          const dup = cart.some(function(e){ return e.domain===prefix && e.itemId===item.id; });
+          if (dup){ dups.push(item.label); }
+          else {
+            cart.push({ domain:prefix, itemId:item.id, label:item.label, medData:null });
+            added.push(item.label);
+          }
+          b.checked = false;
+        });
+        let msg = '';
+        if (added.length) msg = 'Added '+added.length+' to the order list'+(added.length<=3 ? ': '+added.join('; ') : '.');
+        if (dups.length) msg += (msg?' ':'')+'Already on the list: '+dups.join('; ')+'.';
+        setHint(prefix, msg, !added.length && dups.length>0);
+        refreshPicker();
         refreshCart();
       });
+      refreshPicker();
     });
 
     placeBtn.addEventListener('click', function(){
