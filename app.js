@@ -5316,6 +5316,7 @@ window.EKGEngine = {
      collapsible groups so the catalog stays organized and compact, and any
      number of items can be checked and added to the order list at once. */
   function renderOrderSelectHtml(groups, prefix, fieldLabel, placeholder){
+    const single = prefix==='diet';   /* diet orders are mutually exclusive: one at a time */
     const groupsHtml = groups.map(function(g, gi){
       return '<details class="order-check-group">'+
         '<summary><span class="ocg-name">'+escapeHtml(g.category)+'</span>'+
@@ -5324,7 +5325,7 @@ window.EKGEngine = {
           g.items.map(function(it){
             const cid = 'chk_'+prefix+'_'+escapeHtml(it.id);
             return '<label class="order-check-item" for="'+cid+'">'+
-              '<input type="checkbox" class="order-check" id="'+cid+'" data-prefix="'+prefix+'" data-group="'+prefix+'_'+gi+'" value="'+escapeHtml(it.id)+'">'+
+              '<input type="'+(single?'radio':'checkbox')+'"'+(single?' name="chk_'+prefix+'"':'')+' class="order-check" id="'+cid+'" data-prefix="'+prefix+'" data-group="'+prefix+'_'+gi+'" value="'+escapeHtml(it.id)+'">'+
               '<span>'+escapeHtml(it.label)+'</span></label>';
           }).join('')+
         '</div>'+
@@ -5332,14 +5333,14 @@ window.EKGEngine = {
     }).join('');
     return '<div class="order-picker order-picker-multi">'+
         '<div class="order-picker-field">'+
-          '<div class="order-picker-label" id="lbl_'+prefix+'">'+escapeHtml(fieldLabel)+' <span class="order-picker-sub">— check all that apply</span></div>'+
+          '<div class="order-picker-label" id="lbl_'+prefix+'">'+escapeHtml(fieldLabel)+' <span class="order-picker-sub">'+(single?'— select one':'— check all that apply')+'</span></div>'+
           '<div class="order-checklist" role="group" aria-labelledby="lbl_'+prefix+'" id="sel_'+prefix+'" data-prefix="'+prefix+'">'+
             groupsHtml+
           '</div>'+
         '</div>'+
         '<div class="order-picker-actions">'+
           '<button class="btn-secondary order-clear-btn" type="button" data-clear="'+prefix+'" disabled>Clear</button>'+
-          '<button class="btn-secondary order-add-btn" type="button" data-add="'+prefix+'" disabled>Add Selected to Order List</button>'+
+          '<button class="btn-secondary order-add-btn" type="button" data-add="'+prefix+'" disabled>'+(single?'Set Diet Order':'Add Selected to Order List')+'</button>'+
         '</div>'+
       '</div>'+
       '<div class="order-picker-hint" id="hint_'+prefix+'"></div>';
@@ -5472,7 +5473,8 @@ window.EKGEngine = {
         const n = checkedBoxes().length;
         addBtn.disabled = n===0;
         clearBtn.disabled = n===0;
-        addBtn.textContent = n>0 ? 'Add '+n+' Selected to Order List' : 'Add Selected to Order List';
+        if (prefix==='diet') addBtn.textContent = 'Set Diet Order';
+        else addBtn.textContent = n>0 ? 'Add '+n+' Selected to Order List' : 'Add Selected to Order List';
         Array.prototype.slice.call(list.querySelectorAll('[data-group-count]')).forEach(function(badge){
           const gid = badge.getAttribute('data-group-count');
           const c = boxes.filter(function(b){ return b.checked && b.getAttribute('data-group')===gid; }).length;
@@ -5490,6 +5492,27 @@ window.EKGEngine = {
       addBtn.addEventListener('click', function(){
         const cart = getOrderCart(p.id);
         const added = [], dups = [];
+        if (prefix==='diet'){
+          /* One diet order at a time: a newly chosen diet replaces any diet already staged. */
+          const pick = checkedBoxes()[0];
+          if (!pick) return;
+          const item = findCatalogItem(prefix, pick.value);
+          if (!item) return;
+          let replaced = null;
+          for (let i=cart.length-1;i>=0;i--){
+            if (cart[i].domain==='diet'){
+              if (cart[i].itemId===item.id){ setHint(prefix, item.label+' is already on the pending order list.', true); return; }
+              replaced = cart[i].label;
+              cart.splice(i,1);
+            }
+          }
+          cart.push({ domain:prefix, itemId:item.id, label:item.label, medData:null });
+          pick.checked = false;
+          setHint(prefix, 'Diet order set: '+item.label+(replaced ? ' (replaced '+replaced+')' : ''));
+          refreshPicker();
+          refreshCart();
+          return;
+        }
         checkedBoxes().forEach(function(b){
           const item = findCatalogItem(prefix, b.value);
           if (!item) return;
