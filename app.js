@@ -583,7 +583,7 @@ const AUTO_READ = {normal:1, sinusBrady:1, sinusTach:1};
    STATIC 12-LEAD RENDERER (printed-page style)
    ===================================================================== */
 const PCOL = {bg:'#fff', small:'#f6caca', big:'#e59a9a', trace:'#111418', lab:'#3a1f1f', head:'#1a2530', sub:'#4d5a66'};
-const HEAD_MM = 18, FOOT_MM = 7;
+const HEAD_MM = 22, FOOT_MM = 7;
 function drawPage(E, o){
   o = o || {};
   const p = o.ppm || 6, Wpx = Math.round(W_MM*p), Hpx = Math.round((HEAD_MM+H_MM+FOOT_MM)*p);
@@ -597,6 +597,14 @@ function drawPage(E, o){
   c.font='400 '+Math.round(3.1*p)+'px Arial,Helvetica,sans-serif'; c.fillStyle=PCOL.sub;
   if(o.line1) c.fillText(o.line1, 3*p, 12.2*p);
   if(o.line2) c.fillText(o.line2, 3*p, 16.4*p);
+  // machine-style measurements block (vent rate, PR, QRS, QT/QTc)
+  if(o.meas){
+    c.fillStyle=PCOL.head; c.font='700 '+Math.round(3.1*p)+'px Arial,Helvetica,sans-serif';
+    o.meas.forEach(function(row,i){ const y=(5.6+i*4.2)*p;
+      c.textAlign='left'; c.fillText(row[0], 112*p, y);
+      c.textAlign='right'; c.fillText(row[1], 162*p, y); });
+    c.font='400 '+Math.round(3.1*p)+'px Arial,Helvetica,sans-serif'; c.fillStyle=PCOL.sub;
+  }
   c.textAlign='right';
   if(o.right1) c.fillText(o.right1, (W_MM-3)*p, 7*p);
   if(o.right2) c.fillText(o.right2, (W_MM-3)*p, 12.2*p);
@@ -653,16 +661,36 @@ function build(spec){
 }
 function axisWord(d){ if(d>=-30&&d<=90) return 'normal axis'; if(d<-30&&d>=-90) return 'left axis deviation'; if(d>90&&d<=180) return 'right axis deviation'; return 'extreme axis'; }
 function measure(spec){ const E=build(spec); return computeTruth(E).m; }
+/* Machine-style measurements printed on the tracing and listed in the report.
+   Rate is the set (average) rate so it matches case reports exactly; for
+   Wenckebach the conducted ventricular rate is measured from the beats. */
+const PR_NOTE = {wenckebach:'variable', hyperkSevere:'not measurable'};
+function measFromE(E, s){
+  const t=computeTruth(E).m, sp=E.sp;
+  const rate = s.pattern==='wenckebach' ? Math.round(s.rate*((s.ratio||3)-1)/(s.ratio||3)) : s.rate;
+  return { rate:rate, pr: PR_NOTE[s.pattern] ? null : t.pr, prNote: PR_NOTE[s.pattern]||'', qrs:t.qrs,
+           qt: Math.round(sp.qtc*Math.sqrt(60/rate)*100)*10, qtc: Math.round(sp.qtc*100)*10, axis:t.axis };
+}
+function measurements(spec){ const s=normSpec(spec); return measFromE(build(s), s); }
+function measRows(m){
+  return [['Vent. rate', m.rate+' BPM'], ['PR interval', m.pr!=null ? m.pr+' ms' : '\u2014 ('+m.prNote+')'],
+          ['QRS duration', m.qrs+' ms'], ['QT/QTc', m.qt+'/'+m.qtc+' ms']];
+}
+function measurementLines(spec){
+  const m=measurements(spec);
+  return ['Ventricular rate: '+m.rate+' BPM', 'PR interval: '+(m.pr!=null ? m.pr+' ms' : '\u2014 ('+m.prNote+')'),
+          'QRS duration: '+m.qrs+' ms', 'QT/QTc: '+m.qt+'/'+m.qtc+' ms'];
+}
 /* A plain-language read for the rhythm-only patterns (used when a case has
    no hand-written EKG report). Other patterns return null — their report
    text comes from the case or the facilitator. */
 function autoRead(spec){
   const s=normSpec(spec); if(!AUTO_READ[s.pattern]) return null;
-  const m=measure(s), rate=m.rate;
+  const m=measurements(s), rate=m.rate;
   const rhythm = rate<60 ? 'Sinus bradycardia' : (rate>100 ? 'Sinus tachycardia' : 'Normal sinus rhythm');
   const ax=(m.axis>0?'+':'')+m.axis+'°';
   return {
-    findings: rhythm+' at '+rate+'/min. PR '+m.pr+' ms, QRS '+m.qrs+' ms, QT/QTc '+m.qt+'/'+m.qtc+' ms. QRS axis '+ax+' ('+axisWord(m.axis)+'). No pathologic Q waves. No acute ST-segment or T-wave changes.',
+    findings: rhythm+'. QRS axis '+ax+' ('+axisWord(m.axis)+'). No pathologic Q waves. No acute ST-segment or T-wave changes.',
     impression: rhythm+(rate>=60&&rate<=100 ? '; normal EKG.' : '; otherwise normal EKG.')
   };
 }
@@ -672,7 +700,7 @@ function toDataURL(spec, header){
   const key=[s.pattern,s.rate,s.seed,s.pr,s.ratio,h.title,h.line1,h.line2,h.right1,h.right2].join('|');
   if(cache[key]) return cache[key];
   let url=null;
-  try{ const cv=drawPage(build(s), h); url = cv ? cv.toDataURL('image/png') : null; }catch(e){ url=null; }
+  try{ const E=build(s); const cv=drawPage(E, Object.assign({}, h, {meas: measRows(measFromE(E, s))})); url = cv ? cv.toDataURL('image/png') : null; }catch(e){ url=null; }
   cache[key]=url; return url;
 }
 function patternFor(rate){ return rate<60 ? 'sinusBrady' : (rate>100 ? 'sinusTach' : 'normal'); }
@@ -682,7 +710,7 @@ window.EKGEngine = {
   groups: ()=>{ const g=[]; RH_LIST.forEach(r=>{ if(g.indexOf(r.g)<0) g.push(r.g); }); return g; },
   has: id=>!!RH[id],
   name: id=>RH[id] ? RH[id].name : id,
-  normSpec, measure, autoRead, toDataURL, patternFor, newSeed
+  normSpec, measure, measurementLines, autoRead, toDataURL, patternFor, newSeed
 };
 })();
 
@@ -1238,7 +1266,7 @@ window.EKGEngine = {
     const who = clinicianName ? ('Ordering provider: '+clinicianName) : 'Ordering provider: (not specified)';
     return 'EXAMINATION: '+t.exam+'\n'+
       'CLINICAL HISTORY: '+(patient.chiefComplaint||'—')+'\n'+who+'\n\n'+
-      'FINDINGS:\n'+findings+'\n\n'+
+      'FINDINGS:\n'+(plan.measureLines && plan.measureLines.length ? plan.measureLines.join('\n')+'\n\n' : '')+findings+'\n\n'+
       'IMPRESSION:\n'+impression;
   }
 
@@ -1302,12 +1330,12 @@ window.EKGEngine = {
       if (tracing){
         const spec = E.normSpec({ pattern:tracing.pattern, rate: tracing.rate || hr, pr:tracing.pr, ratio:tracing.ratio, seed:E.newSeed() });
         plan.tracing = spec;
+        try{ plan.measureLines = E.measurementLines(spec); }catch(err){ plan.measureLines = null; }
         if (!layerHasText && !plan.findings){
           const read = E.autoRead(spec);
           if (read){ plan.findings = read.findings; plan.impression = plan.impression || read.impression; }
           else {
-            const m = E.measure(spec);
-            plan.findings = 'Ventricular rate approximately '+m.rate+'/min. See tracing for full interpretation.';
+            plan.findings = 'See tracing for full interpretation.';
             plan.impression = plan.impression || E.name(spec.pattern)+'.';
           }
         }
