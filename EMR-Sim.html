@@ -218,7 +218,7 @@
 
 <!-- Image viewer (PACS-lite) -->
 <div class="pacs-overlay" id="pacsModal" aria-hidden="true">
-  <div class="pacs-shell" role="dialog" aria-modal="true" aria-labelledby="pacsTitle">
+  <div class="pacs-shell" id="pacsShell" role="dialog" aria-modal="true" aria-labelledby="pacsTitle">
     <div class="pacs-top">
       <div class="pacs-head">
         <div class="pacs-title" id="pacsTitle">Study</div>
@@ -229,6 +229,11 @@
     <div class="pacs-tools">
       <button class="pacs-btn" id="pacsPrev" type="button" title="Previous image (&larr;)">&#9664; Prev</button>
       <button class="pacs-btn" id="pacsNext" type="button" title="Next image (&rarr;)">Next &#9654;</button>
+      <span class="pacs-stack-only pacs-stackbox">
+        <label class="pacs-slider">Slice <input type="range" id="pacsSlice" min="1" max="1" value="1" aria-label="Slice"></label>
+        <span class="pacs-slicenum" id="pacsSliceNum">1 / 1</span>
+        <button class="pacs-btn" id="pacsPlay" type="button" title="Play / pause cine scroll">&#9654; Cine</button>
+      </span>
       <span class="pacs-sep"></span>
       <button class="pacs-btn" id="pacsZoomOut" type="button" title="Zoom out (&minus;)">&minus;</button>
       <button class="pacs-btn" id="pacsZoomIn" type="button" title="Zoom in (+)">+</button>
@@ -247,6 +252,7 @@
         <img id="pacsImg" alt="" draggable="false">
         <div class="pacs-missing" id="pacsMissing"></div>
         <div class="pacs-corner" id="pacsCorner"></div>
+        <div class="pacs-hint pacs-stack-only" id="pacsHint">Scroll wheel: move through slices &nbsp;·&nbsp; Ctrl + scroll: zoom &nbsp;·&nbsp; Drag: pan</div>
       </div>
       <aside class="pacs-report" id="pacsReport">
         <div class="pacs-report-head">Report</div>

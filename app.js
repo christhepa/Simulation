@@ -1405,7 +1405,7 @@ window.EKGEngine = {
   }, true);
 
   /* ---------- Viewer ---------- */
-  const PACS = { open:false, patient:null, order:null, refs:[], idx:0, z:1, tx:0, ty:0, bright:100, contrast:100, invert:false, drag:null, reportOpen:true };
+  const PACS = { open:false, patient:null, order:null, refs:[], idx:0, z:1, tx:0, ty:0, bright:100, contrast:100, invert:false, drag:null, reportOpen:true, stack:false, cine:null, wheelAcc:0, pre:{} };
   function pacsEl(id){ return document.getElementById(id); }
 
   function openPacsViewer(patientId, orderId, idx){
@@ -1420,6 +1420,12 @@ window.EKGEngine = {
     pacsEl('pacsReportText').textContent = (order.result && order.result.text) || 'No report on file.';
     pacsEl('pacsModal').classList.add('open');
     pacsEl('pacsModal').setAttribute('aria-hidden','false');
+    // A study with 4+ pictures behaves like a CT/MRI stack: wheel scrolls slices.
+    PACS.stack = PACS.refs.length>=4 && !PACS.refs.some(function(r){ return r && r.ekg; });
+    PACS.pre = {}; PACS.wheelAcc = 0; pacsStopCine();
+    pacsEl('pacsShell').classList.toggle('pacs-is-stack', PACS.stack);
+    pacsEl('pacsShell').classList.toggle('pacs-no-series', PACS.stack && PACS.refs.length>12);
+    const sl = pacsEl('pacsSlice'); sl.min = 1; sl.max = Math.max(1, PACS.refs.length); sl.value = PACS.idx+1;
     pacsRenderSeries();
     pacsShow(PACS.idx);
     pacsApplyReport();
@@ -1427,7 +1433,7 @@ window.EKGEngine = {
   }
 
   function closePacsViewer(){
-    PACS.open = false;
+    PACS.open = false; pacsStopCine();
     const m = pacsEl('pacsModal');
     if (m){ m.classList.remove('open'); m.setAttribute('aria-hidden','true'); }
     const img = pacsEl('pacsImg'); if (img) img.removeAttribute('src');
@@ -1436,6 +1442,7 @@ window.EKGEngine = {
   function pacsRenderSeries(){
     const host = pacsEl('pacsSeries');
     if (!PACS.refs.length){ host.innerHTML = '<div class="pacs-series-empty">No images</div>'; return; }
+    if (PACS.stack && PACS.refs.length>12){ host.innerHTML = ''; return; }
     host.innerHTML = PACS.refs.map(function(ref, i){
       const info = refInfo(ref, PACS.patient, PACS.order);
       return '<button type="button" class="pacs-series-item'+(i===PACS.idx?' on':'')+'" data-series-idx="'+i+'">'+
@@ -1450,8 +1457,34 @@ window.EKGEngine = {
     miss.textContent = msg; miss.style.display = 'flex';
   }
 
-  function pacsShow(i){
+  function pacsPreload(center){
+    if (!PACS.stack) return;
+    for (let k=-6; k<=6; k++){
+      const j = center+k; if (j<0 || j>=PACS.refs.length || PACS.pre[j]) continue;
+      const inf = refInfo(PACS.refs[j], PACS.patient, PACS.order);
+      if (inf && inf.src){ const im = new Image(); im.src = inf.src; PACS.pre[j] = im; }
+    }
+  }
+
+  function pacsStopCine(){
+    if (PACS.cine){ clearInterval(PACS.cine); PACS.cine = null; }
+    const b = document.getElementById('pacsPlay'); if (b){ b.classList.remove('on'); b.innerHTML = '&#9654; Cine'; }
+  }
+
+  function pacsStep(delta, wrap){
+    const n = PACS.refs.length; if (n<2) return;
+    let j = PACS.idx+delta;
+    if (wrap) j = (j%n+n)%n; else j = Math.max(0, Math.min(n-1, j));
+    if (j!==PACS.idx) pacsShow(j, true);
+  }
+
+  function pacsShow(i, keepView){
     PACS.idx = i;
+    if (PACS.stack){
+      pacsEl('pacsSlice').value = i+1;
+      pacsEl('pacsSliceNum').textContent = (i+1)+' / '+PACS.refs.length;
+      pacsPreload(i);
+    }
     Array.prototype.forEach.call(document.querySelectorAll('.pacs-series-item'), function(b){
       b.classList.toggle('on', +b.getAttribute('data-series-idx')===i);
     });
@@ -1464,7 +1497,7 @@ window.EKGEngine = {
     }
     const info = refInfo(PACS.refs[i], PACS.patient, PACS.order);
     PACS.isEkg = info.isEkg;
-    pacsResetView(true);
+    if (!(keepView && PACS.stack)) pacsResetView(true);
     if (!info.src){ pacsShowMissing(info.missing||'Image unavailable'); pacsSetToolsEnabled(false); pacsCorner(info); return; }
     miss.style.display = 'none';
     img.style.display = 'block';
@@ -1534,8 +1567,14 @@ window.EKGEngine = {
     const modal = pacsEl('pacsModal');
     if (!modal) return;
     pacsEl('pacsClose').addEventListener('click', closePacsViewer);
-    pacsEl('pacsPrev').addEventListener('click', function(){ if (PACS.refs.length>1) pacsShow((PACS.idx-1+PACS.refs.length)%PACS.refs.length); });
-    pacsEl('pacsNext').addEventListener('click', function(){ if (PACS.refs.length>1) pacsShow((PACS.idx+1)%PACS.refs.length); });
+    pacsEl('pacsPrev').addEventListener('click', function(){ if (PACS.refs.length>1){ pacsStopCine(); pacsShow((PACS.idx-1+PACS.refs.length)%PACS.refs.length, true); } });
+    pacsEl('pacsNext').addEventListener('click', function(){ if (PACS.refs.length>1){ pacsStopCine(); pacsShow((PACS.idx+1)%PACS.refs.length, true); } });
+    pacsEl('pacsSlice').addEventListener('input', function(){ pacsStopCine(); pacsShow(+this.value-1, true); });
+    pacsEl('pacsPlay').addEventListener('click', function(){
+      if (PACS.cine){ pacsStopCine(); return; }
+      this.classList.add('on'); this.innerHTML = '&#10074;&#10074; Pause';
+      PACS.cine = setInterval(function(){ pacsStep(1, true); }, 125);
+    });
     pacsEl('pacsZoomIn').addEventListener('click', function(){ pacsZoom(1.25); });
     pacsEl('pacsZoomOut').addEventListener('click', function(){ pacsZoom(0.8); });
     pacsEl('pacsFit').addEventListener('click', function(){ PACS.z=1; PACS.tx=0; PACS.ty=0; pacsFit(); pacsApply(); });
@@ -1551,6 +1590,15 @@ window.EKGEngine = {
     vp.addEventListener('wheel', function(e){
       if (!PACS.refs.length) return;
       e.preventDefault();
+      if (PACS.stack && !e.ctrlKey && !e.metaKey){
+        // Scroll through slices: one mouse-wheel notch = one slice; trackpads accumulate.
+        pacsStopCine();
+        const dy = e.deltaMode===1 ? e.deltaY*40 : e.deltaY;
+        if (Math.abs(dy)>=50){ PACS.wheelAcc = 0; pacsStep(dy>0 ? 1 : -1, false); return; }
+        PACS.wheelAcc += dy;
+        while (Math.abs(PACS.wheelAcc)>=40){ pacsStep(PACS.wheelAcc>0 ? 1 : -1, false); PACS.wheelAcc -= (PACS.wheelAcc>0 ? 40 : -40); }
+        return;
+      }
       const r = vp.getBoundingClientRect();
       pacsZoom(e.deltaY<0 ? 1.12 : 1/1.12, e.clientX-r.left-r.width/2, e.clientY-r.top-r.height/2);
     }, { passive:false });
@@ -1576,6 +1624,10 @@ window.EKGEngine = {
       else if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
       else if (e.key==='ArrowRight'){ pacsEl('pacsNext').click(); }
       else if (e.key==='ArrowLeft'){ pacsEl('pacsPrev').click(); }
+      else if (PACS.stack && (e.key==='ArrowDown' || e.key==='PageDown')){ e.preventDefault(); pacsStopCine(); pacsStep(1, false); }
+      else if (PACS.stack && (e.key==='ArrowUp' || e.key==='PageUp')){ e.preventDefault(); pacsStopCine(); pacsStep(-1, false); }
+      else if (PACS.stack && e.key==='Home'){ e.preventDefault(); pacsStopCine(); pacsShow(0, true); }
+      else if (PACS.stack && e.key==='End'){ e.preventDefault(); pacsStopCine(); pacsShow(PACS.refs.length-1, true); }
       else if (e.key==='+' || e.key==='='){ pacsZoom(1.25); }
       else if (e.key==='-'){ pacsZoom(0.8); }
       else if (e.key==='0'){ pacsEl('pacsReset').click(); }
@@ -6323,7 +6375,7 @@ window.EKGEngine = {
       '</div>';
     }).join('');
     panelImaging.innerHTML = '<div class="card"><h3>Imaging Studies ('+list.length+')</h3>'+
-      '<p class="img-study-hint">Click any image to open it in the viewer (zoom with the mouse wheel, drag to pan, arrow keys to page through a series).</p>'+
+      '<p class="img-study-hint">Click any image to open it in the viewer (zoom with the mouse wheel, drag to pan, arrow keys to page through a series; CT/MRI stacks scroll with the mouse wheel).</p>'+
       rows+'</div>';
   }
 

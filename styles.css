@@ -672,4 +672,12 @@
   .facimg-showall .facimg-other{display:flex;}
   .facimg-tile.checked.facimg-other{display:flex;}
   .facimg-empty{font-size:12px;color:var(--ink-faint);font-style:italic;margin:2px 0 10px;}
+  /* Stack (CT/MRI) scrolling */
+  .pacs-shell:not(.pacs-is-stack) .pacs-stack-only{display:none;}
+  .pacs-stackbox{display:inline-flex;align-items:center;gap:8px;}
+  .pacs-slicenum{font-family:var(--font-data);font-size:12px;color:#dfe6ec;min-width:62px;text-align:center;}
+  .pacs-slider input#pacsSlice{width:170px;}
+  .pacs-hint{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);font-size:11px;color:#9fb0bd;
+    background:rgba(0,0,0,.55);padding:3px 10px;border-radius:99px;pointer-events:none;white-space:nowrap;}
+  .pacs-shell.pacs-no-series .pacs-series{display:none;}
   @media print{.pacs-overlay{display:none!important;}}
