@@ -53,6 +53,24 @@ window.IMAGING_LIBRARY = {
   "us-0001":  { src:"images/us-0001.jpg",  label:"Gallbladder, long axis",     tags:["usRuq","cholecystitis"],      credit:"" },
   ---- end examples ---- */
 
+  /* p01 Whitfield — CT through heart and upper abdomen, 16 axial images, top to bottom */
+  "ct-0001": { src:"images/ct-0001.jpg", label:"Axial, image 1 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0002": { src:"images/ct-0002.jpg", label:"Axial, image 2 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0003": { src:"images/ct-0003.jpg", label:"Axial, image 3 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0004": { src:"images/ct-0004.jpg", label:"Axial, image 4 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0005": { src:"images/ct-0005.jpg", label:"Axial, image 5 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0006": { src:"images/ct-0006.jpg", label:"Axial, image 6 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0007": { src:"images/ct-0007.jpg", label:"Axial, image 7 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0008": { src:"images/ct-0008.jpg", label:"Axial, image 8 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0009": { src:"images/ct-0009.jpg", label:"Axial, image 9 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0010": { src:"images/ct-0010.jpg", label:"Axial, image 10 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0011": { src:"images/ct-0011.jpg", label:"Axial, image 11 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0012": { src:"images/ct-0012.jpg", label:"Axial, image 12 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0013": { src:"images/ct-0013.jpg", label:"Axial, image 13 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0014": { src:"images/ct-0014.jpg", label:"Axial, image 14 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0015": { src:"images/ct-0015.jpg", label:"Axial, image 15 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+  "ct-0016": { src:"images/ct-0016.jpg", label:"Axial, image 16 of 16", tags:["ctAbdPelvis","axial","stack"], credit:"Case courtesy of Stefan Tigges, Radiopaedia.org, rID: 196733 (CC BY-NC-SA 3.0) https://radiopaedia.org/cases/196733" },
+
 };
 
 /* Default images for a study type, used for any patient who has no
@@ -67,4 +85,5 @@ window.IMAGING_DEFAULTS = {
      p03: { cxr: { images:["cxr-0005"], findings:"…", impression:"…" } }  */
 window.IMAGING_ASSIGNMENTS = {
   // p01: { cxr: ["cxr-0003"] },
+  p01: { ctAbdPelvis: ["ct-0001", "ct-0002", "ct-0003", "ct-0004", "ct-0005", "ct-0006", "ct-0007", "ct-0008", "ct-0009", "ct-0010", "ct-0011", "ct-0012", "ct-0013", "ct-0014", "ct-0015", "ct-0016"] },
 };

@@ -637,6 +637,7 @@
     text-shadow:0 1px 2px #000;pointer-events:none;
   }
   .pacs-credit{color:#9fb0bd;}
+  .pacs-credit a{color:#9fd0ff;pointer-events:auto;text-decoration:underline;}
   .pacs-report{width:340px;flex-shrink:0;border-left:1px solid #2c343b;background:#f7f9fa;color:var(--ink);display:flex;flex-direction:column;min-height:0;}
   .pacs-report.collapsed{display:none;}
   .pacs-report-head{padding:10px 14px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--teal-dark);border-bottom:1px solid var(--border);}

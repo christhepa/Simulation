@@ -1487,7 +1487,7 @@ window.EKGEngine = {
     if (!info){ c.textContent=''; return; }
     c.innerHTML = escapeHtml(PACS.patient.last+', '+PACS.patient.first)+'<br>'+escapeHtml(PACS.order.label)+'<br>'+
       'Image '+(PACS.idx+1)+' of '+PACS.refs.length+' · '+escapeHtml(info.label)+'<br>'+
-      'Zoom '+Math.round(PACS.z*100)+'%'+(info.credit ? '<br><span class="pacs-credit">'+escapeHtml(info.credit)+'</span>' : '');
+      'Zoom '+Math.round(PACS.z*100)+'%'+(info.credit ? '<br><span class="pacs-credit">'+escapeHtml(info.credit).replace(/(https:\/\/[^\s<]+)/g,'<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>')+'</span>' : '');
   }
 
   function pacsFit(){
