@@ -436,16 +436,19 @@ class Ecg{
   constructor(rng, t0, t1){
     this.rng=rng; this.t0=t0; this.t1=t1;
     this.g=[]; this.pl=[]; this.loc=[]; this.beats=[]; this.ans={}; this.hl=null;
-    this.swap=false; this.caption=''; this.art={}; this.looseEl=null; this.sp=null;
+    this.swap=false; this.caption=''; this.art={}; this.looseEl=null; this.sp=null; this.pExtra=[]; this.noPR=false;
   }
   g3(c,s,v,k){ if(k===0) return; this.g.push({c, s, v:(k==null?v:vs(v,k))}); }
   p3(on,off,r1,r2,v,k){ this.pl.push({on, off, r1, r2, v:(k==null?v:vs(v,k))}); }
   lg(lead,c,s,a){ if(a) this.loc.push({lead, c, s, a}); }
   lp(lead,on,off,r1,r2,a){ if(a) this.loc.push({lead, on, off, r1, r2, a, p:1}); }
+  // Pacemaker output spike: a very narrow dipole component, so its height differs from lead to lead
+  spike(t,v){ this.g.push({c:Math.round(t*1000)/1000, s:0.0011, v}); }
   // One P-QRS-T complex. tOn = QRS onset.
   beat(tOn, sp, o){
     const odd = (o.i%2===1), qk = (sp.alt && odd) ? sp.alt : 1;
-    const pOn = tOn - sp.pr;
+    const pOn = tOn - sp.pr, pc = sp.pace;
+    if(pc){ if(pc.a) this.spike(pOn-pc.lat, pc.a); if(pc.v2) this.spike(tOn-pc.vlat-pc.d2, pc.v2); if(pc.v) this.spike(tOn-pc.vlat, pc.v); }
     if(sp.p) for(const c of sp.p) this.g3(pOn+c[0], c[1], c[2]);
     if(sp.prseg) this.p3(pOn+0.085, tOn+0.004, 0.008, 0.004, sp.prseg);
     for(const c of sp.qrs) this.g3(tOn+c[0], c[1], (sp.altV && odd) ? va(c[2], sp.altV) : c[2], qk);
@@ -456,7 +459,7 @@ class Ecg{
     if(sp.u) this.g3(tEnd+0.075, 0.042, sp.u);
     if(sp.jw) this.g3(J+0.008, 0.012, sp.jw);
     if(sp.local) sp.local(this, {tOn, J, pk, tEnd, pOn, T, rr:o.rr, i:o.i});
-    const b = {t:tOn+0.04, on:tOn, off:J, pOn:sp.p?pOn:null, pk, tEnd, qt:QT, rr:o.rr};
+    const b = {t:tOn+0.04, on:tOn, off:J, pOn:sp.p?pOn:null, prOn:(pc&&pc.a)?pOn-pc.lat:(sp.p?pOn:null), spA:(pc&&pc.a)?pOn-pc.lat:null, spV:(pc&&pc.v)?tOn-pc.vlat:null, pk, tEnd, qt:QT, rr:o.rr};
     this.beats.push(b); return b;
   }
 }
@@ -562,6 +565,25 @@ function localT(map, depth, o={}){
    Rate, axis, PR, QRS and QTc are computed from the generated tracing.
    ===================================================================== */
 const N_ANS = {chamb:['none'], stt:['none'], loc:['none']};
+/* =====================================================================
+   PACED RHYTHMS
+   Output spikes are narrow dipole components, so they are big in some leads and nearly absent in others.
+   Ventricular pacing from the RV apex produces an LBBB-like wide QRS with a superior axis; biventricular
+   pacing activates the LV late-to-early, giving a dominant R in V1 and a negative QRS in lead I.
+   ===================================================================== */
+function spikeVec(r, mag){ return vs(vn([r.u(0.2,1), r.u(-0.4,1), r.u(-0.6,0.8)]), mag); }
+function pacedRun(E, rate, sp, jit){
+  E.sp=sp; const r=E.rng, RR=60/rate; let t=E.t0+r.u(0,RR), i=0;
+  while(t<E.t1){ const rr=RR*(1+(jit?r.u(-jit,jit):0)); E.beat(t, sp, {rr, i}); t+=rr; i++; }
+}
+// Wide, LBBB-like paced complex: ax = frontal axis, zd = anterior (+) / posterior (−) direction of the mean vector
+function pacedWide(r, ax, zd, qd, A){
+  const a=ax*Math.PI/180, k=qd/0.15, dir=[Math.cos(a),Math.sin(a),zd], m=vs(dir,A), un=vn(dir), sp=baseSpec(r,{axis:ax, qtc:r.u(0.46,0.5), qd});
+  sp.qd=qd; sp.qrs=[[0.03*k,0.014*k,vs(m,0.25)],[0.066*k,0.021*k,vs(m,0.8)],[0.108*k,0.021*k,vs(m,0.75)]];
+  sp.st={v:vs(un,-r.u(0.1,0.15)), r1:0.01, r2:0.04}; sp.t={v:vs(un,-r.u(0.3,0.4)), s:0.05};
+  return sp;
+}
+
 const RH_LIST = [
 /* ---------- NORMAL & TECHNICAL ---------- */
 {id:'normal', g:'Normal & Technical', name:'Normal 12-lead EKG', rate:[55,98],
@@ -773,11 +795,44 @@ const RH_LIST = [
    sinus(E,rt,sp); E.caption='Coved ST elevation ≥ 2 mm in V1–V2 descending into an inverted T'; },
  ans:{chamb:['none'],stt:['coved'],loc:['none','anterior']},
  hl:[{leads:['V1','V2'],kind:'up',txt:'coved ST↑'}],
- crit:{axis:'Normal',int:'Normal (PR may be long)',p:'Normal',qrs:'RBBB-like terminal positivity in V1–V2',st:'Coved elevation ≥ 2 mm at the J point in V1–V2',t:'Inverted in V1–V2',leads:'V1–V2',key:'Sodium-channelopathy with sudden-death risk — ask about syncope and family history'}}
+ crit:{axis:'Normal',int:'Normal (PR may be long)',p:'Normal',qrs:'RBBB-like terminal positivity in V1–V2',st:'Coved elevation ≥ 2 mm at the J point in V1–V2',t:'Inverted in V1–V2',leads:'V1–V2',key:'Sodium-channelopathy with sudden-death risk — ask about syncope and family history'}},
+
+/* ---------- PACED ---------- */
+{id:'apace', g:'Paced', name:'Atrial paced rhythm', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng, sp=baseSpec(r,{pr:r.u(0.14,0.17)}); sp.pace={a:spikeVec(r,r.u(0.22,0.4)), lat:r.u(0.012,0.02)}; pacedRun(E,rt,sp); E.caption='Small atrial spike before every P wave; the QRS and T wave are normal'; },
+ ans:N_ANS,
+ hl:[{leads:['II','V1'],kind:'note',txt:'A spike → P'}],
+ crit:{axis:'Normal (follows the patient’s native conduction)',int:'Spike-to-QRS 120–200 ms · QRS < 110 ms · QTc normal',p:'Atrial pacing spike immediately before each P wave',qrs:'Narrow and normal — the ventricles are activated through the normal conduction system',st:'Isoelectric',t:'Normal',leads:'Spike is most visible in II and V1',key:'Atrial spikes can be tiny — look for a small vertical line before the P wave, best seen in II and V1'}},
+{id:'vpace', g:'Paced', name:'Ventricular paced rhythm (RV apical pacing)', rate:[55,85],
+ gen:(E,rt)=>{ const r=E.rng, sp=pacedWide(r, r.u(-85,-45), -0.72, r.u(0.15,0.19), r.u(1.0,1.25)); sp.p=null; sp.pace={v:spikeVec(r,r.u(0.35,0.6)), vlat:0.004};
+   E.noPR=true; E.ans.pr=['na'];
+   if(r.chance(0.5)){ const pp=baseSpec(r).p, ar=r.u(rt+10,Math.min(105,rt+30)), PP=60/ar; for(let t=E.t0+r.u(0,PP); t<E.t1; t+=PP){ for(const c of pp) E.g3(t+c[0], c[1], c[2]); E.pExtra.push(t); } E.caption='Ventricular spike before every wide QRS; P waves march through independently'; }
+   else E.caption='Ventricular spike before every wide QRS; no atrial activity or atrial spike';
+   pacedRun(E,rt,sp); },
+ ans:{chamb:['none'],stt:['secondary'],loc:['none']},
+ hl:[{leads:['V1','V2','V3'],kind:'note',txt:'spike → QS'},{leads:['II','III','aVF'],kind:'down',txt:'neg. QRS'},{leads:['I','aVL'],kind:'note',txt:'R wave'}],
+ crit:{axis:'Left superior (≈ −45° to −90°)',int:'No PR measured when only the ventricle is paced · QRS ≥ 120 ms (typically 160–200) · QTc overestimated',p:'None related to the QRS — absent, fibrillatory, or independent sinus P waves',qrs:'LBBB-like: deep QS or rS in V1–V3, upright in I and aVL, negative in II, III, aVF',st:'Secondary — discordant to the QRS',t:'Discordant to the QRS',leads:'Spike before every QRS; V1–V3; II, III, aVF',key:'Spike + LBBB morphology + superior axis = pacing from the RV apex. Use the modified Sgarbossa criteria to look for infarction'}},
+{id:'avpace', g:'Paced', name:'AV sequential (dual-chamber) paced rhythm', rate:[55,95],
+ gen:(E,rt)=>{ const r=E.rng, sp=pacedWide(r, r.u(-85,-45), -0.72, r.u(0.15,0.19), r.u(1.0,1.25)); sp.pr=r.u(0.13,0.165); sp.pace={a:spikeVec(r,r.u(0.22,0.4)), v:spikeVec(r,r.u(0.35,0.6)), lat:r.u(0.012,0.02), vlat:0.004}; pacedRun(E,rt,sp); E.caption='Atrial spike → P wave → ventricular spike → wide QRS'; },
+ ans:{chamb:['none'],stt:['secondary'],loc:['none']},
+ hl:[{leads:['II'],kind:'note',txt:'A + V spikes'},{leads:['V1','V2','V3'],kind:'note',txt:'LBBB-like'}],
+ crit:{axis:'Left superior (≈ −45° to −90°)',int:'Atrial spike to QRS (programmed AV delay) 120–200 ms · QRS ≥ 120 ms',p:'Atrial spike before each P wave',qrs:'Wide LBBB-like complex with a ventricular spike ahead of it',st:'Secondary — discordant to the QRS',t:'Discordant to the QRS',leads:'Both spikes best seen in II and V1',key:'Two spikes per beat — atrial spike, P wave, ventricular spike, wide QRS'}},
+{id:'ptrack', g:'Paced', name:'Atrial-sensed, ventricular-paced rhythm (P-tracking)', rate:[60,105],
+ gen:(E,rt)=>{ const r=E.rng, sp=pacedWide(r, r.u(-85,-45), -0.72, r.u(0.15,0.19), r.u(1.0,1.25)); sp.pr=r.u(0.13,0.19); sp.pace={v:spikeVec(r,r.u(0.35,0.6)), vlat:0.004}; pacedRun(E,rt,sp,0.01); E.caption='Normal sinus P wave, then a ventricular spike after a fixed delay and a wide QRS'; },
+ ans:{chamb:['none'],stt:['secondary'],loc:['none']},
+ hl:[{leads:['II'],kind:'note',txt:'P → V spike'},{leads:['V1','V2','V3'],kind:'note',txt:'LBBB-like'}],
+ crit:{axis:'Left superior (≈ −45° to −90°)',int:'P wave to ventricular spike (programmed AV delay) 120–200 ms · QRS ≥ 120 ms',p:'Normal sinus P wave before every spike; no atrial spike',qrs:'Wide LBBB-like complex with a ventricular spike ahead of it',st:'Secondary — discordant to the QRS',t:'Discordant to the QRS',leads:'Spike best seen in II and V1',key:'A native P wave drives the ventricular spike — the pacemaker tracks the sinus rate (rate varies with the sinus node)'}},
+{id:'bivpace', g:'Paced', name:'Biventricular (CRT) paced rhythm', rate:[60,100],
+ gen:(E,rt)=>{ const r=E.rng, sp=pacedWide(r, r.u(110,160), 0.55, r.u(0.125,0.15), r.u(0.95,1.2)); sp.pr=r.u(0.12,0.17);
+   sp.pace={v:spikeVec(r,r.u(0.35,0.6)), vlat:0.004}; if(r.chance(0.65)) { sp.pace.v2=spikeVec(r,r.u(0.3,0.5)); sp.pace.d2=r.u(0.015,0.04); }
+   pacedRun(E,rt,sp,0.01); E.caption='Spike(s) before a QRS with a dominant R in V1 and a negative QRS in lead I'; },
+ ans:{chamb:['none'],stt:['secondary'],loc:['none']},
+ hl:[{leads:['V1'],kind:'note',txt:'dominant R'},{leads:['I'],kind:'note',txt:'neg. QRS'},{leads:['V6'],kind:'note',txt:'S wave'}],
+ crit:{axis:'Right or extreme (≈ +110° to +160°, “northwest” possible)',int:'QRS ≥ 120 ms but narrower than with RV pacing alone (≈ 120–150) · programmed AV delay 120–200 ms',p:'Usually sinus P waves tracked by the device',qrs:'RBBB-like: dominant R in V1, negative QRS in I, S wave in V6; one or two closely spaced spikes',st:'Secondary — discordant to the QRS',t:'Discordant to the QRS',leads:'V1 (R wave), I (negative); spikes in II and V1',key:'Dominant R in V1 with a negative lead I after a spike — biventricular pacing (CRT) in heart failure; a change to LBBB-like morphology suggests loss of LV capture'}}
 ];
 const RH = {}; RH_LIST.forEach(r=>{ RH[r.id]=r; r.dx=r.id; });
 const DX_NAMES = {}; RH_LIST.forEach(r=>{ DX_NAMES[r.dx]=r.name; });
-const GROUPS = ['Normal & Technical','Conduction','Chamber Enlargement','Ischemia & Infarction','Electrolytes & Drugs','Other'];
+const GROUPS = ['Normal & Technical','Conduction','Chamber Enlargement','Ischemia & Infarction','Electrolytes & Drugs','Other','Paced'];
 
 // Look-alike patterns used as quick-quiz distractors
 const CONFUSE = {
@@ -791,7 +846,9 @@ const CONFUSE = {
   hyperk:['dewinter','erepol','antstemi','hypoca'], hypok:['digoxin','lqt','hypoca','avrisch'], hyperca:['digoxin','normal','hyperk','hypoca'], hypoca:['lqt','hypok','hyperca','normal'],
   lqt:['hypoca','hypok','hypothermia','tca'], digoxin:['avrisch','lvh','hypok','hyperca'], tca:['lbbb','rbbb','wpw','hyperk'],
   pericarditis:['erepol','infstemi','antlat','effusion'], effusion:['pericarditis','normal','pe','hypothermia'], pe:['rvh','wellens','rbbb','lpfb'],
-  hypothermia:['erepol','lqt','hypoca','pericarditis'], brugada:['rbbb','antstemi','erepol','wellens']
+  hypothermia:['erepol','lqt','hypoca','pericarditis'], brugada:['rbbb','antstemi','erepol','wellens'],
+  apace:['normal','avpace','lareversal','erepol'], vpace:['lbbb','avpace','ptrack','bivpace'], avpace:['vpace','ptrack','lbbb','bivpace'],
+  ptrack:['avpace','vpace','lbbb','apace'], bivpace:['rbbb','vpace','bifasc','ptrack']
 };
 
 /* =====================================================================
@@ -863,19 +920,19 @@ function computeTruth(E){
   let sum=0; for(let i=1;i<bs.length;i++) sum+=bs[i].t-bs[i-1].t;
   const vals=[60/(sum/(bs.length-1)), bs.length*6, E.rate], rate=new Set();
   for(const v of vals) for(const b of RATE_BANDS) if(v>=b.lo-4 && v<=b.hi+4) rate.add(b.k);
-  const ax=axisOf(E), pr=sp.pr*1000, qrs=sp.qd*1000, qtc=sp.qtc*1000;
+  const ax=axisOf(E), pr=(sp.pr+((sp.pace&&sp.pace.a)?sp.pace.lat:0))*1000, qrs=sp.qd*1000, qtc=sp.qtc*1000;
   const a=Object.assign({}, R.ans, E.ans);
-  return {rate:[...rate], axis:axisCats(ax), pr:band(pr,[['short',0,119,5],['normal',120,200,5],['long',201,999,5]]),
+  return {rate:[...rate], axis:axisCats(ax), pr:a.pr||band(pr,[['short',0,119,5],['normal',120,200,5],['long',201,999,5]]),
     qrs:band(qrs,[['normal',0,109,4],['ivcd',110,119,4],['wide',120,999,4]]), qtc:band(qtc,[['short',0,359,10],['normal',360,460,10],['long',461,999,10]]),
     chamb:a.chamb, stt:a.stt, loc:a.loc,
-    m:{rate:Math.round(60/(sum/(bs.length-1))), axis:ax, pr:Math.round(pr/10)*10, qrs:Math.round(qrs/10)*10, qt:Math.round(sp.qtc*Math.sqrt(60/E.rate)*100)*10, qtc:Math.round(qtc/10)*10}};
+    m:{rate:Math.round(60/(sum/(bs.length-1))), axis:ax, pr:E.noPR?null:Math.round(pr/10)*10, qrs:Math.round(qrs/10)*10, qt:Math.round(sp.qtc*Math.sqrt(60/E.rate)*100)*10, qtc:Math.round(qtc/10)*10}};
 }
 
 /* Systematic answer options */
 const OPT = {
   rate: RATE_BANDS.map(b=>[b.k,b.label]),
   axis: [['normal','Normal (−30° to +90°)'],['lad','Left axis deviation (−30° to −90°)'],['rad','Right axis deviation (+90° to +180°)'],['extreme','Extreme axis (−90° to ±180°)']],
-  pr: [['normal','Normal (120–200 ms)'],['short','Short (< 120 ms)'],['long','Prolonged (> 200 ms)']],
+  pr: [['normal','Normal (120–200 ms)'],['short','Short (< 120 ms)'],['long','Prolonged (> 200 ms)'],['na','Not measurable (no P wave related to the QRS)']],
   qrs: [['normal','Normal (< 110 ms)'],['ivcd','Borderline / incomplete (110–119 ms)'],['wide','Wide (≥ 120 ms)']],
   qtc: [['short','Short (< 360 ms)'],['normal','Normal (360–460 ms)'],['long','Prolonged (> 460 ms)']],
   chamb: [['none','No hypertrophy or atrial enlargement'],['lvh','Left ventricular hypertrophy'],['rvh','Right ventricular hypertrophy'],['lae','Left atrial enlargement'],['rae','Right atrial enlargement']],
@@ -889,7 +946,7 @@ function optLabel(step, k){ const o=OPT[step].find(x=>x[0]===k); return o?o[1]:'
 /* =====================================================================
    12-LEAD VIEW (ECG paper renderer)
    ===================================================================== */
-const COL = {bg:'#fff7f7', small:'#f3c4c4', big:'#e08a8a', trace:'#111418', P:'#1f5fbf', QRS:'#b3261e', T:'#2e7d32', note:'#4a4f55', cal:'#00838f', lab:'#5a2a2a'};
+const COL = {bg:'#fff7f7', small:'#f3c4c4', big:'#e08a8a', trace:'#111418', P:'#1f5fbf', QRS:'#b3261e', T:'#2e7d32', note:'#4a4f55', cal:'#00838f', lab:'#5a2a2a', pace:'#8e24aa'};
 const HL = {up:['rgba(179,38,30,0.07)','rgba(179,38,30,0.75)','#b3261e'], down:['rgba(31,95,191,0.07)','rgba(31,95,191,0.75)','#1f5fbf'], note:['rgba(0,131,143,0.07)','rgba(0,131,143,0.75)','#00737d']};
 const CELL = {}; LAYOUT.forEach((row,ri)=>row.forEach((L,ci)=>{ CELL[L]={r:ri,c:ci}; }));
 const views=[];
@@ -981,7 +1038,7 @@ class TwelveView{
     if(this.labels) this.drawLabels(rs);
     this.capEl.textContent = (this.labels && this.E.caption) ? 'Clue: '+this.E.caption : '';
     const m=this.truth && this.truth.m;
-    this.measEl.textContent = (this.labels && m) ? 'Measured: rate '+m.rate+'/min · PR '+m.pr+' ms · QRS '+m.qrs+' ms · QT/QTc '+m.qt+'/'+m.qtc+' ms · QRS axis '+(m.axis>0?'+':'')+m.axis+'°' : '';
+    this.measEl.textContent = (this.labels && m) ? 'Measured: rate '+m.rate+'/min · PR '+(m.pr==null?'n/a':m.pr+' ms')+' · QRS '+m.qrs+' ms · QT/QTc '+m.qt+'/'+m.qtc+' ms · QRS axis '+(m.axis>0?'+':'')+m.axis+'°' : '';
     if(this.calipers) this.drawCalipers();
   }
   drawHighlights(){
@@ -1005,17 +1062,20 @@ class TwelveView{
     const E=this.E, p=this.pd, d=this.dpr, top=(ROW_BASE[3]-17)*p; let bracketDone=false;
     for(const [a,b,P] of segs){
       const inWin=t=>t>=P+a+0.03 && t<=P+b-0.03 && t>=0;
+      for(const tp0 of E.pExtra){ const tp=tp0+0.045; if(inWin(tp) && tp-P<=5.2) this.text('P',this.X(tp-P),Math.max(top,this.Y(3,this.vMax(RHY_LEAD,tp-0.03,tp+0.03))-5*d),COL.P,10); }
       for(const bt of E.beats){
         if(!inWin(bt.t) || bt.t-P>5.2) continue;     // label the first half of the rhythm strip only, to keep it readable
         const X=t=>this.X(t-P), Y=v=>this.Y(3,v);
         if(bt.pOn!=null && inWin(bt.pOn+0.045)){ const tp=bt.pOn+0.045; this.text('P',X(tp),Math.max(top,Y(this.vMax(RHY_LEAD,tp-0.03,tp+0.03))-5*d),COL.P,10); }
+        if(bt.spA!=null && inWin(bt.spA)) this.text('A',X(bt.spA)-1.5*d,(ROW_BASE[3]-11)*p,COL.pace,10,'right');
+        if(bt.spV!=null && inWin(bt.spV)) this.text('V',X(bt.spV)-1.5*d,(ROW_BASE[3]-11)*p,COL.pace,10,'right');
         this.text('QRS',X(bt.t),Math.max(top,Y(this.vMax(RHY_LEAD,bt.on,bt.off))-5*d),COL.QRS,9);
         if(inWin(bt.pk)) this.text('T',X(bt.pk),Math.max(top,Y(this.vMax(RHY_LEAD,bt.pk-0.04,bt.pk+0.04))-5*d),COL.T,10);
-        if(!bracketDone && bt.pOn!=null && inWin(bt.pOn) && inWin(bt.tEnd)){
-          bracketDone=true; const yb=(ROW_BASE[3]+7)*p, yq=(ROW_BASE[3]+11)*p, xt=X(bt.tEnd)+2.5*p;
-          this.bracket(X(bt.pOn),X(bt.on),yb,COL.P); this.bracket(X(bt.on),X(bt.off),yb,COL.QRS); this.bracket(X(bt.on),X(bt.tEnd),yq,COL.T);
-          this.text('PR '+ms10(bt.on-bt.pOn)+' ms',xt,yb+1.2*p,COL.P,9.5,'left');
-          this.text('QRS '+ms10(bt.off-bt.on)+' ms',xt+19*p,yb+1.2*p,COL.QRS,9.5,'left');
+        if(!bracketDone && inWin(bt.prOn!=null?bt.prOn:bt.on) && inWin(bt.tEnd)){
+          bracketDone=true; const hasPR=bt.prOn!=null, yb=(ROW_BASE[3]+7)*p, yq=(ROW_BASE[3]+11)*p, xt=X(bt.tEnd)+2.5*p;
+          if(hasPR){ this.bracket(X(bt.prOn),X(bt.on),yb,COL.P); this.text('PR '+ms10(bt.on-bt.prOn)+' ms',xt,yb+1.2*p,COL.P,9.5,'left'); }
+          this.bracket(X(bt.on),X(bt.off),yb,COL.QRS); this.bracket(X(bt.on),X(bt.tEnd),yq,COL.T);
+          this.text('QRS '+ms10(bt.off-bt.on)+' ms',hasPR?xt+19*p:xt,yb+1.2*p,COL.QRS,9.5,'left');
           this.text('QT '+ms10(bt.qt)+' ms',xt,yq+1.2*p,COL.T,9.5,'left');
         }
       }
@@ -1213,7 +1273,7 @@ function stepsTable(q){
 }
 function measLine(q){
   const m=q.truth.m;
-  return 'Measured: rate ≈ '+m.rate+'/min · PR '+m.pr+' ms · QRS '+m.qrs+' ms · QTc '+m.qtc+' ms · QRS axis '+(m.axis>0?'+':'')+m.axis+'°'+(q.art.type!=='none'?' · artifact: '+artName(q.art,q.S):'');
+  return 'Measured: rate ≈ '+m.rate+'/min · PR '+(m.pr==null?'n/a':m.pr+' ms')+' · QRS '+m.qrs+' ms · QTc '+m.qtc+' ms · QRS axis '+(m.axis>0?'+':'')+m.axis+'°'+(q.art.type!=='none'?' · artifact: '+artName(q.art,q.S):'');
 }
 function showFeedback(q){
   const R=RH[q.id], st=quiz.settings;

@@ -464,7 +464,7 @@ class Strip{
   constructor(rng, t0, t1){
     this.rng=rng; this.t0=t0; this.t1=t1;
     this.ev=[]; this.cont=[]; this.beats=[]; this.ps=[]; this.notes=[]; this.fLabels=[];
-    this.caption=''; this.ans={}; this.rateOverride=null; this.qrsOverride=null;
+    this.caption=''; this.ans={}; this.rateOverride=null; this.qrsOverride=null; this.spikes=[];
     this.sc=rng.u(0.8,1.25); this.pAmp=rng.u(0.1,0.2); this.tAmp=rng.u(0.2,0.38);
     this.qrsN=morphNormal(rng,this.sc); this.pN=pShapeNormal(this.pAmp,rng);
   }
@@ -494,6 +494,24 @@ class Strip{
     return this.QRS(pt-0.05+pr-m.on, m, {rr:o.rr, pOn:pt-0.05, label:o.label});
   }
   note(t, txt){ this.notes.push({t, txt}); }
+  // ---- Pacemaker support (only used by the Paced / Pacer Malfunction rhythms) ----
+  // Spike heights, polarity and the wide paced-QRS shape are chosen once per strip.
+  paceInit(){
+    const r=this.rng, sg=r.chance(0.75)?1:-1;
+    this.spA=sg*r.u(0.45,0.8); this.spV=sg*r.u(0.8,1.4);
+    this.qrsP=morphWide(r,this.sc,{id:'PV', sign:r.chance(0.7)?-1:1, w:r.u(0.15,0.19)});
+    this.caption='Pacing spikes: A = atrial, V = ventricular';
+  }
+  // Output spike ('A' atrial, 'V' ventricular), placed on a whole millisecond so every spike reaches full height
+  spike(t, kind){
+    t=Math.round(t*1000)/1000;
+    this.ev.push({c:t, s:0.0011, a:kind==='A'?this.spA:this.spV}); this.spikes.push({t, kind}); return t;
+  }
+  // Ventricular-paced beat: V spike just ahead of a wide paced QRS whose centre is t
+  paceV(t, o={}){
+    const m=this.qrsP; this.spike(t+m.on-0.004,'V');
+    const b=this.QRS(t, m, {rr:o.rr, label:o.label, pOn:o.pOn}); b.paced=true; return b;
+  }
 }
 
 function render(S, D){
@@ -608,6 +626,85 @@ function vfib(S, A){
   S.caption='Chaotic waveform — no identifiable P, QRS, or T';
 }
 function prAns(pr){ return pr>0.205 ? ['long'] : ['normal']; }
+
+/* =====================================================================
+   PACEMAKER RHYTHM GENERATORS
+   Spike → capture timing follows device behaviour: a spike only captures when the
+   ventricle is out of its refractory period (~320 ms after the last QRS).
+   ===================================================================== */
+// Atrial pacing with intrinsic AV conduction (AAI, or DDD working as AP–VS). PR is measured from the spike.
+function pacedAtrial(S, rate){
+  S.paceInit(); const r=S.rng, RR=60/rate, pr=r.u(0.15,0.19); let t=S.t0+r.u(0,RR);
+  while(t<S.t1){ const ts=S.spike(t,'A'); S.conduct(ts+0.05, pr, null, {rr:RR}); t+=RR; }
+  S.ans.pr=prAns(pr);
+  S.caption='Atrial spike (A) before every P wave; the QRS is narrow because the ventricles conduct normally';
+}
+// Ventricular pacing (VVI): V spike before every wide QRS; atria are fibrillating, silent, or independent
+function pacedVent(S, rate){
+  S.paceInit(); const r=S.rng, RR=60/rate, v=r.pick(['none','fib','dissoc']);
+  if(v==='fib'){ fibWaves(S,false); S.ans.p=['fib']; S.ans.pr=['na']; S.caption='Ventricular spike (V) before every wide QRS, over a fibrillatory baseline'; }
+  else if(v==='dissoc'){ dissocP(S, r.u(rate+10,Math.min(105,rate+35))); S.ans.p=['more']; S.ans.pr=['dissoc']; S.caption='Ventricular spike (V) before every wide QRS; P waves march through independently'; }
+  else { S.ans.p=['absent','na']; S.ans.pr=['na']; S.caption='Ventricular spike (V) before every wide QRS; no atrial activity or atrial spike'; }
+  let t=S.t0+r.u(0,RR); while(t<S.t1){ S.paceV(t,{rr:RR}); t+=RR; }
+}
+// Dual-chamber sequential pacing: A spike → P wave → V spike → wide QRS (PR = A-spike to QRS onset)
+function pacedAV(S, rate){
+  S.paceInit(); const r=S.rng, RR=60/rate, av=r.u(0.15,0.19), m=S.qrsP; let t=S.t0+r.u(0,RR);
+  while(t<S.t1){ const ts=S.spike(t,'A'); S.P(ts+0.05,null); S.paceV(ts+av-m.on+0.004,{rr:RR,pOn:ts}); t+=RR; }
+  S.caption='Atrial spike (A), P wave, then ventricular spike (V) and a wide QRS — both chambers paced';
+}
+// Atrial-sensed, ventricular-paced (P-tracking): native P wave, V spike after the programmed AV delay
+function pacedTrack(S, rate){
+  S.paceInit(); const r=S.rng, RR=60/rate, av=r.u(0.13,0.19), m=S.qrsP; let t=S.t0+r.u(0,RR), prev=RR;
+  while(t<S.t1){ S.P(t,null); S.paceV(t-0.05+av-m.on+0.004,{rr:prev,pOn:t-0.05}); const rr=RR*(1+r.u(-0.012,0.012)); t+=rr; prev=rr; }
+  S.caption='Sinus P wave, then a ventricular spike (V) after a fixed delay — the pacemaker tracks the P wave';
+}
+// Demand (VVI) pacing: the sinus rate dips below the pacemaker's lower rate every few seconds; intrinsic beats inhibit the pacer
+function pacedDemand(S, rate){
+  S.paceInit(); const r=S.rng, LRI=60/rate, m=S.qrsN, mP=S.qrsP, pr=r.u(0.14,0.19);
+  const base=Math.min(r.u(0.62,0.76),LRI*0.8), top=LRI*r.u(1.22,1.4), Tr=r.u(4.2,5.0), tpk=r.u(2.0,3.8);   // sinus R–R swings between base and top; top exceeds the pacemaker interval
+  const Ps=[]; let tp=S.t0-r.u(0,1);
+  while(tp<S.t1+1.5){ Ps.push(tp); tp+=base+(top-base)*(0.5+0.5*Math.cos(2*Math.PI*(tp-tpk)/Tr)); }
+  let lastS=S.t0-r.u(0.1,LRI*0.9), lastQ=lastS-0.3;
+  const pace=lim=>{ while(lastS+LRI<lim){ const sp=lastS+LRI, c=sp-mP.on+0.004; S.paceV(c,{rr:LRI}); lastS=sp; lastQ=c; } };
+  for(const p of Ps){
+    const q=p-0.05+pr-m.on; pace(q-0.005); S.P(p,null);
+    if(q>=lastQ+0.32){ S.QRS(q,m,{rr:Math.min(1.5,Math.max(0.45,q-lastQ)), pOn:p-0.05}); lastS=q; lastQ=q; }
+  }
+  pace(S.t1+1);
+  S.caption='Narrow sinus beats while the sinus rate is fast enough; when it slows, the pacemaker fires at its lower rate';
+}
+// Failure to capture: output spikes that are not followed by a QRS
+function pacedNoCapture(S, rate){
+  S.paceInit(); const r=S.rng, RR=60/rate, cyc=r.i(3,5), nf=(cyc>=4&&r.chance(0.5))?2:1, ph=r.i(0,cyc-1), m=S.qrsP;
+  dissocP(S, r.u(Math.max(70,rate+10),100));
+  let t=S.t0+r.u(0,RR), i=0;
+  while(t<S.t1){ if(((i+ph)%cyc)<nf) S.spike(t+m.on-0.004,'V'); else S.paceV(t,{rr:RR}); t+=RR; i++; }
+  S.caption='Some ventricular spikes (V) are followed by no QRS — the output did not depolarize the ventricle';
+}
+// Failure to sense (undersensing): the pacemaker fires on schedule whatever the intrinsic rhythm does
+function pacedNoSense(S, rate){
+  S.paceInit(); const r=S.rng, PI=60/rate, IR=60/(rate*r.u(1.22,1.45)), m=S.qrsN, mP=S.qrsP, pr=r.u(0.14,0.19), ev=[];
+  let tp=S.t0+r.u(0,IR); while(tp<S.t1+1){ ev.push({t:tp-0.05+pr-m.on,k:'p',p:tp}); tp+=IR*(1+r.u(-0.01,0.01)); }
+  let ts=S.t0+r.u(0,PI); while(ts<S.t1+1){ ev.push({t:ts,k:'s'}); ts+=PI; }
+  ev.sort((a,b)=>a.t-b.t);
+  let lastQ=S.t0-1;
+  for(const e of ev){
+    if(e.k==='p'){ S.P(e.p,null); if(e.t>=lastQ+0.32){ S.QRS(e.t,m,{rr:Math.min(1.5,Math.max(0.45,e.t-lastQ)),pOn:e.p-0.05}); lastQ=e.t; } }
+    else { const sp=S.spike(e.t,'V'); if(sp>=lastQ+0.3){ const c=sp-mP.on+0.004; S.QRS(c,mP,{rr:PI}); lastQ=c; } }
+  }
+  S.caption='The pacemaker ignores the patient’s own beats: spikes fall on or after native QRS complexes and capture only when the ventricle has recovered';
+}
+// Oversensing: the pacemaker mistakes noise for a heartbeat and withholds its output
+function pacedOverSense(S, rate){
+  S.paceInit(); const r=S.rng, RR=60/rate, cyc=r.i(3,4), ph=r.i(0,cyc-1), bursts=[];
+  dissocP(S, r.u(Math.max(70,rate+10),100));
+  let t=S.t0+r.u(0,RR), i=0;
+  while(t<S.t1){ if((i+ph)%cyc===0) bursts.push(t); else S.paceV(t,{rr:RR}); t+=RR; i++; }
+  const nz=makeNoise(r,0.008,S.t0,S.t1);
+  S.cont.push(x=>{ for(const b of bursts){ const d=(x-(b-0.15))/0.4; if(d>-1&&d<1) return 0.16*nz(x)*(1-d*d); } return 0; });
+  S.caption='A burst of noise precedes each pause — the missing spike (no output) shows the pacemaker was inhibited';
+}
 
 /* =====================================================================
    RHYTHM BANK
@@ -804,11 +901,47 @@ const RH_LIST = [
 {id:'chbv', g:'AV Blocks', name:'Third-degree AV block (ventricular escape)', dx:'chb', rate:[22,40], rl:'Ventricular rate',
  gen:(S,rt)=>{ ventRun(S,rt,morphWide(S.rng,S.sc,{w:S.rng.u(0.16,0.2),id:'E'}),0.01); dissocP(S,S.rng.u(60,95)); S.caption='P waves and QRS complexes are independent (AV dissociation)'; },
  ans:{reg:['reg'],p:['more'],pr:['dissoc']},
- crit:{rate:'Atrial 60–100; ventricular 20–40',rhythm:'Atrial regular; ventricular regular',p:'Regular, more P waves than QRS complexes',pr:'No relationship — P waves march through',qrs:'≥ 120 ms (ventricular escape)',key:'Complete AV dissociation with a wide, slow escape rhythm'}}
+ crit:{rate:'Atrial 60–100; ventricular 20–40',rhythm:'Atrial regular; ventricular regular',p:'Regular, more P waves than QRS complexes',pr:'No relationship — P waves march through',qrs:'≥ 120 ms (ventricular escape)',key:'Complete AV dissociation with a wide, slow escape rhythm'}},
+
+/* ---------- PACED ---------- */
+{id:'apace', g:'Paced', name:'Atrial paced rhythm', rate:[55,100], rl:'Paced rate',
+ gen:(S,rt)=>pacedAtrial(S,rt),
+ ans:{reg:['reg'],p:['ap'],pr:['normal']},
+ crit:{rate:'At the programmed (or sensor-driven) rate, usually 60–100/min',rhythm:'Very regular',p:'A pacing spike immediately before each P wave',pr:'Spike-to-QRS 120–200 ms, constant',qrs:'< 120 ms (normal conduction)',key:'Atrial spike → P wave → narrow QRS; the spike precedes the P, not the QRS'}},
+{id:'vpace', g:'Paced', name:'Ventricular paced rhythm (VVI)', rate:[55,85], rl:'Paced rate',
+ gen:(S,rt)=>pacedVent(S,rt),
+ ans:{reg:['reg'],p:['absent','na'],pr:['na']},
+ crit:{rate:'At the programmed rate, usually 60–80/min',rhythm:'Very regular',p:'None related to the QRS — absent, fibrillatory, or independent sinus P waves',pr:'None (no AV relationship)',qrs:'≥ 120 ms; LBBB-like, T wave opposite the QRS',key:'Spike directly before every wide QRS with no atrial spike; the QRS is wide because the impulse starts in the ventricle'}},
+{id:'avpace', g:'Paced', name:'AV sequential (dual-chamber) paced rhythm', rate:[55,95], rl:'Paced rate',
+ gen:(S,rt)=>pacedAV(S,rt),
+ ans:{reg:['reg'],p:['ap'],pr:['normal']},
+ crit:{rate:'At the programmed rate, usually 60–90/min',rhythm:'Very regular',p:'Atrial spike before each P wave',pr:'Atrial spike to ventricular spike (programmed AV delay) 120–200 ms, constant',qrs:'≥ 120 ms, with a ventricular spike before it',key:'Two spikes per beat: atrial spike → P wave → ventricular spike → wide QRS'}},
+{id:'ptrack', g:'Paced', name:'Atrial-sensed, ventricular-paced rhythm (P-tracking)', rate:[60,110], rl:'Atrial (sinus) rate',
+ gen:(S,rt)=>pacedTrack(S,rt),
+ ans:{reg:['reg'],p:['normal'],pr:['normal']},
+ crit:{rate:'Follows the sinus rate (between the lower and upper tracking rates)',rhythm:'Regular, with slight sinus variation',p:'Normal sinus P wave before every spike (no atrial spike)',pr:'P to ventricular spike = programmed AV delay, 120–200 ms, constant',qrs:'≥ 120 ms, with a ventricular spike before it',key:'Native P wave, ventricular spike after a fixed delay, wide QRS — the ventricle follows the atrium'}},
+{id:'demand', g:'Paced', name:'Demand pacing (VVI) with intrinsic beats', rate:[50,65], rl:'Pacemaker lower rate',
+ gen:(S,rt)=>pacedDemand(S,rt),
+ ans:{reg:['irr','pat','int'],p:['normal','more'],pr:['normal','variable']},
+ crit:{rate:'Intrinsic rate above the pacemaker’s lower rate; paced beats appear at the lower rate',rhythm:'Irregular — paced beats appear whenever the sinus rate slows',p:'Sinus P waves; those before paced beats are unrelated to them',pr:'Normal for conducted beats; none for paced beats',qrs:'Narrow for intrinsic beats, wide for paced beats',key:'A mixture of narrow native beats and spike-preceded wide beats — the pacemaker fires only when the heart does not'}},
+
+/* ---------- PACER MALFUNCTION ---------- */
+{id:'nocap', g:'Pacer Malfunction', name:'Failure to capture', rate:[55,85], rl:'Paced rate',
+ gen:(S,rt)=>pacedNoCapture(S,rt),
+ ans:{reg:['int','pat'],p:['more'],pr:['dissoc']},
+ crit:{rate:'Effective rate is lower than the programmed rate',rhythm:'Regular spikes; pauses where capture is lost',p:'Independent P waves (more P waves than QRS complexes)',pr:'No relationship',qrs:'Wide when captured',key:'Spikes that are NOT followed by a QRS — causes include lead dislodgement, high threshold, low output, battery depletion'}},
+{id:'nosense', g:'Pacer Malfunction', name:'Failure to sense (undersensing)', rate:[55,75], rl:'Pacemaker rate',
+ gen:(S,rt)=>pacedNoSense(S,rt),
+ ans:{reg:['irr','int'],p:['normal','more'],pr:['normal','variable','dissoc']},
+ crit:{rate:'Native rate faster than the pacemaker rate',rhythm:'Irregular',p:'Sinus P waves',pr:'Normal for native beats',qrs:'Narrow native beats mixed with wide captured beats',key:'Spikes fire regardless of the patient’s own beats (on or just after native QRS complexes); those that land in the refractory period do not capture'}},
+{id:'oversense', g:'Pacer Malfunction', name:'Oversensing (inappropriate inhibition)', rate:[60,85], rl:'Paced rate',
+ gen:(S,rt)=>pacedOverSense(S,rt),
+ ans:{reg:['int','pat'],p:['more'],pr:['dissoc']},
+ crit:{rate:'Effective rate is lower than the programmed rate',rhythm:'Regular, interrupted by pauses',p:'Independent P waves (more P waves than QRS complexes)',pr:'No relationship',qrs:'Wide for paced beats',key:'Pauses with NO spike — the pacemaker senses noise (myopotentials, lead fracture, T waves) and withholds its output'}}
 ];
 const RH = {}; RH_LIST.forEach(r=>{ RH[r.id]=r; if(!r.dx) r.dx=r.id; });
 const DX_NAMES = {}; RH_LIST.forEach(r=>{ if(!DX_NAMES[r.dx]) DX_NAMES[r.dx] = (r.dx==='chb') ? 'Third-degree (complete) AV block' : r.name; });
-const GROUPS = ['Sinus','Atrial','Junctional','Ventricular','AV Blocks'];
+const GROUPS = ['Sinus','Atrial','Junctional','Ventricular','AV Blocks','Paced','Pacer Malfunction'];
 
 // Look-alike rhythms used as quick-quiz distractors
 const CONFUSE = {
@@ -823,7 +956,10 @@ const CONFUSE = {
   aivr:['idio','vt','ajr','jesc'], vt:['svt','tdp','aivr','vfc'], tdp:['vfc','vt','vff','trip'], vfc:['vff','tdp','vt','asys'],
   vff:['asys','vfc','agonal','tdp'], asys:['vff','agonal','chbv','vfc'], agonal:['idio','asys','vff','chbv'], avb1:['nsr','mob1','sbrady','mob2'],
   mob1:['mob2','avb21','pacb','avb1'], mob2:['mob1','avb21','pacb','hgavb'], avb21:['mob2','mob1','hgavb','sbrady'],
-  hgavb:['chbv','avb21','mob2','chbj'], chbj:['hgavb','avb21','jesc','mob2'], chbv:['hgavb','idio','avb21','mob2']
+  hgavb:['chbv','avb21','mob2','chbj'], chbj:['hgavb','avb21','jesc','mob2'], chbv:['hgavb','idio','avb21','mob2'],
+  apace:['nsr','avpace','pac','avb1'], vpace:['avpace','idio','aivr','chbv'], avpace:['vpace','ptrack','apace','idio'],
+  ptrack:['avpace','vpace','apace','nsr'], demand:['vpace','ptrack','sarr','pvc'],
+  nocap:['oversense','nosense','chbv','vpace'], nosense:['nocap','demand','pvc','oversense'], oversense:['nocap','nosense','mob2','vpace']
 };
 
 /* =====================================================================
@@ -887,7 +1023,7 @@ function computeTruth(S){
 const OPT = {
   rate: RATE_BANDS.map(b=>[b.k,b.label]),
   reg: [['reg','Regular'],['int','Regular, interrupted by early beats or pauses'],['pat','Regularly irregular (repeating pattern / group beating)'],['irr','Irregularly irregular'],['none','No organized rhythm / no QRS complexes']],
-  p: [['normal','Normal sinus P waves, one before each QRS'],['premature','Sinus P waves plus premature P waves of a different shape'],['abnormal','Uniform but abnormal (ectopic) P waves'],['multi','Varying P-wave shapes (3 or more)'],['more','More P waves than QRS complexes'],['flutter','Flutter (sawtooth) waves'],['fib','Fibrillatory baseline, no discrete P waves'],['absent','Absent, hidden, or retrograde (inverted) P waves'],['na','No organized activity to assess']],
+  p: [['normal','Normal sinus P waves, one before each QRS'],['premature','Sinus P waves plus premature P waves of a different shape'],['abnormal','Uniform but abnormal (ectopic) P waves'],['multi','Varying P-wave shapes (3 or more)'],['more','More P waves than QRS complexes'],['flutter','Flutter (sawtooth) waves'],['fib','Fibrillatory baseline, no discrete P waves'],['ap','Atrial pacing spike before each P wave'],['absent','Absent, hidden, or retrograde (inverted) P waves'],['na','No organized activity to assess']],
   pr: [['normal','120–200 ms and constant'],['short','Shorter than 120 ms'],['long','Longer than 200 ms and constant'],['lengthen','Progressively lengthens until a QRS is dropped'],['variable','Varies without a pattern'],['dissoc','No relationship between P waves and QRS (AV dissociation)'],['na','Not measurable / no P waves']],
   qrs: [['narrow','Narrow (< 120 ms)'],['wide','Wide (≥ 120 ms)'],['mixed','Narrow beats with some wide beats'],['none','No discernible QRS complexes']]
 };
@@ -897,7 +1033,7 @@ function optLabel(step, k){ const o=OPT[step].find(x=>x[0]===k); return o?o[1]:'
 /* =====================================================================
    STRIP VIEW (ECG paper renderer)
    ===================================================================== */
-const COL = {bg:'#fff7f7', small:'#f3c4c4', big:'#e08a8a', trace:'#111418', P:'#1f5fbf', QRS:'#b3261e', T:'#2e7d32', note:'#4a4f55', cal:'#00838f'};
+const COL = {bg:'#fff7f7', small:'#f3c4c4', big:'#e08a8a', trace:'#111418', P:'#1f5fbf', QRS:'#b3261e', T:'#2e7d32', note:'#4a4f55', cal:'#00838f', pace:'#8e24aa'};
 const views=[];
 class StripView{
   constructor(host){
@@ -994,6 +1130,7 @@ class StripView{
   drawLabels(tA,tB,xmm){
     const S=this.S, p=this.pd, d=this.dpr, inWin=t=>t>=0&&t>=tA+0.02&&t<=tB-0.02, top=11*d;
     for(const pw of S.ps){ if(!pw.lab||!inWin(pw.t)) continue; const y=Math.max(top,this.Y(this.vMax(pw.t-0.03,pw.t+0.03))-5*d); this.text(pw.txt,this.X(pw.t,tA,xmm),y,COL.P,10); }
+    for(const sp of S.spikes){ if(!inWin(sp.t)) continue; const y=Math.max(top,this.Y(Math.max(0.3,this.vAt(sp.t)))-4*d); this.text(sp.kind,this.X(sp.t,tA,xmm)-2*d,y,COL.pace,10,'right'); }
     const seen={}; let lastPrX=-1e9;
     S.beats.forEach((b,i)=>{
       if(!inWin(b.t)) return;
