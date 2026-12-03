@@ -987,6 +987,20 @@ window.EKGEngine = {
      numeric bounds — both are optional and every existing numeric component
      is unaffected. */
   function buildLabLine(comp, val){
+    /* Values may arrive as numbers, numeric strings ("4.2"), or free text a
+       case author typed (e.g. "TNTC", ">50"). Numeric strings are converted;
+       free text is shown as written and kept out of trend graphs. Before this
+       check, any text value crashed the whole result (val.toFixed). */
+    if (typeof val==='string' && val.trim()!=='' && isFinite(Number(val))) val = Number(val);
+    if (typeof val!=='number' || !isFinite(val)){
+      if (val===undefined || val===null || val==='' || typeof val==='number') val = comp.def;
+      else {
+        const txt = String(val).trim();
+        const high = /^(TNTC|too numerous|>)/i.test(txt);
+        return { compId: comp.id, raw: null, value: txt, flag: high ? 'H' : '',
+                 unit: comp.unit, label: comp.label, range: comp.rangeLabel || comp.range.join('\u2013') };
+      }
+    }
     let flag = '';
     if (comp.critHigh!==undefined && val>=comp.critHigh) flag='C';
     else if (comp.critLow!==undefined && val<=comp.critLow) flag='C';
@@ -1157,11 +1171,7 @@ window.EKGEngine = {
     const overrideGram = (patient.csfGram!==undefined) ? patient.csfGram : CSF_DEFAULT_GRAM;
     const lines = CSF_COMPONENTS.map(function(comp){
       const profile = patient.labProfile || {};
-      const raw = profile[comp.id];
-      const val = (raw!==undefined) ? raw : comp.def;
-      let flag='';
-      if (val>comp.range[1]) flag='H'; else if (comp.range[1]>0 && val<comp.range[0]) flag='L';
-      return { value: val.toFixed(comp.dec), flag: flag, unit: comp.unit, label: comp.label, range: comp.range.join('–') };
+      return buildLabLine(comp, profile[comp.id]);
     });
     return { lines: lines, gram: overrideGram };
   }
@@ -1170,11 +1180,7 @@ window.EKGEngine = {
     const overrideGram = (patient.synovialGram!==undefined) ? patient.synovialGram : SYNOVIAL_DEFAULT_GRAM;
     const lines = SYNOVIAL_COMPONENTS.map(function(comp){
       const profile = patient.labProfile || {};
-      const raw = profile[comp.id];
-      const val = (raw!==undefined) ? raw : comp.def;
-      let flag='';
-      if (val>comp.range[1]) flag='H'; else if (comp.range[1]>0 && val<comp.range[0]) flag='L';
-      return { value: val.toFixed(comp.dec), flag: flag, unit: comp.unit, label: comp.label, range: comp.range.join('–') };
+      return buildLabLine(comp, profile[comp.id]);
     });
     return { lines: lines, gram: overrideGram };
   }
@@ -2929,8 +2935,6 @@ window.EKGEngine = {
       bun: 22,
       cr: 1.3,
       glu: 98,
-      calc: 9.1,
-      ua: 7.5,
       uacolor: 3,
       uaclarity: 1,
       uasg: 1.027,
@@ -2961,9 +2965,7 @@ window.EKGEngine = {
             co2: 24,
             bun: 16,
             cr: 0.9,
-            glu: 98,
-            calc: 9.1,
-            ua: 7.5
+            glu: 98
           },
           orderedBy: "Annual physical"
         }
@@ -4149,6 +4151,7 @@ window.EKGEngine = {
     Object.keys(LAB_PANELS).forEach(function(pid){
       if (LAB_PANELS[pid].kind==='numeric') LAB_PANELS[pid].components.forEach(function(c){ validComps[c.id]=true; });
     });
+    CSF_COMPONENTS.concat(SYNOVIAL_COMPONENTS).forEach(function(c){ validComps[c.id]=true; });
     Object.keys(parsed.labProfile||{}).forEach(function(k){
       if (!validComps[k]) problems.push('labProfile: "'+k+'" is not a known lab component id');
     });
@@ -5640,7 +5643,7 @@ window.EKGEngine = {
   }
 
   function sparklineHtml(comp, dates){
-    const pts = dates.map(function(d){ return comp.points[d]; }).filter(Boolean);
+    const pts = dates.map(function(d){ return comp.points[d]; }).filter(function(x){ return x && typeof x.raw==='number' && isFinite(x.raw); });
     if (pts.length < 2) return '';
     const vals = pts.map(function(x){ return x.raw; });
     let lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
@@ -6837,4 +6840,4 @@ window.EKGEngine = {
     startApp();
   });
 
-})();
+})();
