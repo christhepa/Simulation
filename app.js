@@ -5,6 +5,9 @@
    copied verbatim from 12-Lead-Trainer.html (the section between
    "CONSTANTS" and "12-LEAD VIEW"). If you improve a pattern there, copy the
    same section into this block of app.js so both tools stay in step.
+   Quiz-only parts of that section (answer options, distractor lists, the
+   artifact generator and the live-strip builder) are left out here because
+   the EMR never uses them; don't copy those back in.
 
    Added for EMR-Sim:
      • a few extra patterns the EMR cases need (1st-degree AV block,
@@ -32,11 +35,8 @@ const PAGE_MM = PAGE_S*MM_PER_S;   // 250 mm
 const W_MM = LEFT_MM + PAGE_MM;    // 260 mm
 const H_MM = 150;
 const ROW_BASE = [25, 61, 97, 133];  // isoelectric line of each row (mm from top)
-const ROW_H = 36;
-const LIVE_S = 120;            // length of generated live sequence (s) — a multiple of PAGE_S
 const LAYOUT = [['I','aVR','V1','V4'],['II','aVL','V2','V5'],['III','aVF','V3','V6']];
 const RHY_LEAD = 'II';
-const LEADS = ['I','II','III','aVR','aVL','aVF','V1','V2','V3','V4','V5','V6'];
 
 /* =====================================================================
    RANDOM + NOISE
@@ -47,16 +47,6 @@ function makeRng(seed){
   return { next:f, u:(a,b)=>a+(b-a)*f(), i:(a,b)=>Math.floor(a+(b-a+1)*f()), pick:arr=>arr[Math.floor(f()*arr.length)], chance:p=>f()<p };
 }
 function newSeed(){return Math.floor(Math.random()*2147483647)+1;}
-function makeNoise(rng, spacing, t0, t1){
-  const n = Math.ceil((t1-t0)/spacing)+3, v = new Float32Array(n);
-  for(let i=0;i<n;i++) v[i]=rng.u(-1,1);
-  return t=>{
-    const x=(t-t0)/spacing; let i=Math.floor(x);
-    if(i<0) i=0; if(i>n-2) i=n-2;
-    const f=x-i, w=(1-Math.cos(Math.PI*f))/2;
-    return v[i]*(1-w)+v[i+1]*w;
-  };
-}
 
 /* =====================================================================
    CARDIAC VECTOR MODEL
@@ -429,66 +419,10 @@ const RH_LIST = [
 ];
 const RH = {}; RH_LIST.forEach(r=>{ RH[r.id]=r; r.dx=r.id; });
 const DX_NAMES = {}; RH_LIST.forEach(r=>{ DX_NAMES[r.dx]=r.name; });
-const GROUPS = ['Normal & Technical','Conduction','Chamber Enlargement','Ischemia & Infarction','Electrolytes & Drugs','Other'];
-
-// Look-alike patterns used as quick-quiz distractors
-const CONFUSE = {
-  normal:['erepol','lafb','lareversal','hyperca'], erepol:['pericarditis','antstemi','normal','hyperk'], lareversal:['lpfb','normal','rvh','pe'],
-  rbbb:['bifasc','brugada','rvh','wpw'], lbbb:['lvh','wpw','tca','antstemi'], lafb:['normal','bifasc','lpfb','oldinf'], lpfb:['rvh','pe','lareversal','lafb'],
-  bifasc:['rbbb','lafb','lbbb','rvh'], wpw:['lbbb','rbbb','lvh','tca'],
-  lvh:['lbbb','antstemi','lae','digoxin'], rvh:['rbbb','pe','lpfb','poststemi'], lae:['rae','normal','lvh','hypok'], rae:['lae','pe','rvh','normal'],
-  antstemi:['antlat','wellens','erepol','dewinter'], antlat:['antstemi','latstemi','pericarditis','erepol'], latstemi:['antlat','infstemi','lvh','pericarditis'],
-  infstemi:['infpost','pericarditis','oldinf','latstemi'], infpost:['infstemi','poststemi','avrisch','pe'], poststemi:['rvh','infpost','avrisch','wpw'],
-  wellens:['pe','antstemi','lvh','dewinter'], dewinter:['hyperk','antstemi','avrisch','wellens'], avrisch:['digoxin','lvh','poststemi','pericarditis'], oldinf:['infstemi','lafb','pe','normal'],
-  hyperk:['dewinter','erepol','antstemi','hypoca'], hypok:['digoxin','lqt','hypoca','avrisch'], hyperca:['digoxin','normal','hyperk','hypoca'], hypoca:['lqt','hypok','hyperca','normal'],
-  lqt:['hypoca','hypok','hypothermia','tca'], digoxin:['avrisch','lvh','hypok','hyperca'], tca:['lbbb','rbbb','wpw','hyperk'],
-  pericarditis:['erepol','infstemi','antlat','effusion'], effusion:['pericarditis','normal','pe','hypothermia'], pe:['rvh','wellens','rbbb','lpfb'],
-  hypothermia:['erepol','lqt','hypoca','pericarditis'], brugada:['rbbb','antstemi','erepol','wellens']
-};
 
 /* =====================================================================
-   ARTIFACT — modelled at the electrode, then re-derived into each lead
+   ANSWER KEY (rate bands, axis, intervals) — used by the EMR's auto-read
    ===================================================================== */
-const ELS=['RA','LA','LL','V1','V2','V3','V4','V5','V6'], LIMB_ELS=['RA','LA','LL'];
-const EL_NAMES={RA:'right arm (RA)',LA:'left arm (LA)',LL:'left leg (LL)',V1:'V1',V2:'V2',V3:'V3',V4:'V4',V5:'V5',V6:'V6'};
-function applyArtifact(E, type, sev, rng){
-  if(!type || type==='none') return;
-  const m={mild:0.5,moderate:1,severe:1.7}[sev]||1, a=E.t0, b=E.t1;
-  const add=(el,f)=>{ (E.art[el]=E.art[el]||[]).push(f); };
-  const tremor=k=>{ const env=makeNoise(rng,0.6,a,b);
-    for(const el of ELS){ const limb=LIMB_ELS.includes(el), amp=(limb?0.055:0.03)*k*m*rng.u(0.6,1.3), n=makeNoise(rng,0.007,a,b);
-      add(el,t=>amp*n(t)*(0.45+0.55*Math.max(0,env(t)+0.4))); } };
-  const ac=k=>{ const ph=rng.u(0,6.28);
-    for(const el of ELS){ const amp=0.035*k*m*rng.u(0.15,1.2), dp=rng.u(-0.25,0.25); add(el,t=>amp*Math.sin(2*Math.PI*60*t+ph+dp)); } };
-  const wander=k=>{ const f=rng.u(0.18,0.33), ph=rng.u(0,6.28);
-    for(const el of ELS){ const limb=LIMB_ELS.includes(el), amp=(limb?0.09:0.24)*k*m*rng.u(0.5,1.2), p=ph+rng.u(-0.8,0.8), n=makeNoise(rng,1.6,a,b);
-      add(el,t=>amp*(0.75*Math.sin(2*Math.PI*f*t+p)+0.45*n(t))); } };
-  const loose=k=>{
-    const el=rng.pick(['RA','LA','LL','RA','LA','LL','V1','V2','V3','V4','V5','V6']); E.looseEl=el;
-    const list=[{s:rng.u(0.3,2.2),d:rng.u(0.4,1.1),off:rng.u(-0.45,0.45)}];
-    for(let t=3+rng.u(0,2); t<b; t+=rng.u(1.8,4.5)) list.push({s:t,d:rng.u(0.3,1.1),off:rng.u(-0.45,0.45)});
-    const n=makeNoise(rng,0.03,a,b), n2=makeNoise(rng,0.012,a,b), n3=makeNoise(rng,0.004,a,b);
-    add(el,t=>{ let lo=0,hi=list.length-1; while(lo<hi){ const mid=(lo+hi+1)>>1; if(list[mid].s<=t) lo=mid; else hi=mid-1; }
-      const B=list[lo], base=0.025*k*m*n3(t); if(t<B.s||t>B.s+B.d) return base;
-      const env=Math.sin(Math.PI*(t-B.s)/B.d); return base+1.1*k*m*env*(0.7*n(t)+0.3*n2(t)+B.off); });
-  };
-  if(type==='tremor') tremor(1); else if(type==='ac') ac(1); else if(type==='wander') wander(1); else if(type==='loose') loose(1);
-  else if(type==='mixed'){ tremor(0.7); wander(0.7); }
-}
-
-/* =====================================================================
-   BUILD + ANSWER KEY
-   ===================================================================== */
-function buildEcg(id, seed, rate, art, live){
-  const R=RH[id], rng=makeRng(seed), D=live?LIVE_S:PAGE_S;
-  const E=new Ecg(rng, -3, D+1.5);
-  const rt = rate!=null ? rate : Math.round(rng.u(R.rate[0],R.rate[1]));
-  E.rate=rt; R.gen(E, rt);
-  if(art && art.type && art.type!=='none') applyArtifact(E, art.type, art.sev, makeRng((seed*7919+13)>>>0));
-  E.beats.sort((x,y)=>x.t-y.t);
-  E.L=render(E, D); E.D=D; E.id=id; E.hl = E.hl || R.hl || [];
-  return E;
-}
 const RATE_BANDS = [
   {k:'lt60', label:'Less than 60/min', lo:0, hi:59},
   {k:'n', label:'60–100/min', lo:60, hi:100},
@@ -522,21 +456,6 @@ function computeTruth(E){
     chamb:a.chamb, stt:a.stt, loc:a.loc,
     m:{rate:Math.round(60/(sum/(bs.length-1))), axis:ax, pr:Math.round(pr/10)*10, qrs:Math.round(qrs/10)*10, qt:Math.round(sp.qtc*Math.sqrt(60/E.rate)*100)*10, qtc:Math.round(qtc/10)*10}};
 }
-
-/* Systematic answer options */
-const OPT = {
-  rate: RATE_BANDS.map(b=>[b.k,b.label]),
-  axis: [['normal','Normal (−30° to +90°)'],['lad','Left axis deviation (−30° to −90°)'],['rad','Right axis deviation (+90° to +180°)'],['extreme','Extreme axis (−90° to ±180°)']],
-  pr: [['normal','Normal (120–200 ms)'],['short','Short (< 120 ms)'],['long','Prolonged (> 200 ms)']],
-  qrs: [['normal','Normal (< 110 ms)'],['ivcd','Borderline / incomplete (110–119 ms)'],['wide','Wide (≥ 120 ms)']],
-  qtc: [['short','Short (< 360 ms)'],['normal','Normal (360–460 ms)'],['long','Prolonged (> 460 ms)']],
-  chamb: [['none','No hypertrophy or atrial enlargement'],['lvh','Left ventricular hypertrophy'],['rvh','Right ventricular hypertrophy'],['lae','Left atrial enlargement'],['rae','Right atrial enlargement']],
-  stt: [['none','No significant ST–T abnormality'],['regional','Regional ST elevation with reciprocal depression'],['diffuse','Diffuse concave ST elevation (± PR depression)'],['depression','ST depression (subendocardial pattern)'],['twi','T-wave inversion or biphasic T without ST elevation'],['dewinter','Upsloping J-point depression with tall symmetric T waves'],['secondary','Secondary (discordant) ST–T changes from abnormal depolarization'],['peaked','Tall, narrow, peaked T waves'],['flatU','Flattened T waves with prominent U waves'],['scooped','Scooped (sagging) ST depression'],['jwave','J-point notching or Osborn (J) waves'],['coved','Coved ST elevation with T inversion in V1–V2']],
-  loc: [['none','Not applicable / not localized'],['anterior','Anterior / anteroseptal (V1–V4)'],['lateral','Lateral (I, aVL, V5–V6)'],['inferior','Inferior (II, III, aVF)'],['posterior','Posterior (ST depression V1–V3)'],['infpost','Inferior + posterior'],['antlat','Anterolateral (V1–V6, I, aVL)'],['diffuse','Diffuse (multiple territories)'],['avr','Diffuse ST depression with ST elevation in aVR']]
-};
-const STEPS=['rate','axis','pr','qrs','qtc','chamb','stt','loc'];
-const STEP_NAMES = {rate:'Rate', axis:'Axis', pr:'PR interval', qrs:'QRS duration', qtc:'QTc', chamb:'Hypertrophy / enlargement', stt:'ST–T changes', loc:'Location', dx:'Interpretation'};
-function optLabel(step, k){ const o=OPT[step].find(x=>x[0]===k); return o?o[1]:'—'; }
 
 
 /* =====================================================================
