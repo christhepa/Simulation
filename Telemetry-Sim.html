@@ -549,12 +549,19 @@
     }
 
     function applyRhythm(id){
+      // Coming out of VF or asystole the HR already reads "--", so restart
+      // the beat count there; stale pre-arrest beats would skew the rate.
+      if (tile.currentId==='vfib' || tile.currentId==='asystole'){
+        tile.rrHistory = [];
+        tile.lastRTime = -10000;
+      }
       tile.currentId = id;
       tile.rhythmState = {};
-      tile.rrHistory = [];
-      tile.lastRTime = -10000;
-      tile.buffer.fill(null);
-      tile.writeIndex = 0;
+      // The sweep keeps running and the new rhythm simply continues from
+      // where the old one left off, as on a real central station. Wiping
+      // the trace or blanking the heart rate here would show students on
+      // the display that a rhythm was changed. The HR average (last 8
+      // beats) drifts to the new rate on its own.
       tile.silenced = false;
       stopChime();
       setAlarmVisual(false);
