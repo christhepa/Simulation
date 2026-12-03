@@ -700,9 +700,9 @@
   /* ---------------------------------------------------------------
      Rhythm library — clinical set and waveforms come from ekg-waveforms.js;
      the defibrillator/pacer fields below are Monitor-only.
-       pace: 'capture'  — pacer captures (paced wide QRS, pulse present)
-             'none'     — pacer spikes appear but never capture (VF)
-             'noeffect' — pacing does not change the rhythm or pulse (PEA)
+       pace: 'capture' — pacer captures (paced wide QRS, pulse present)
+             'none'    — pacer spikes appear over the unchanged rhythm and
+                         never capture (VF, pulseless VT, PEA)
   --------------------------------------------------------------- */
   const RHYTHMS = W.buildRhythms({
     nsr: { shockable:false, cardiovertible:false, pace:'capture',
@@ -733,13 +733,13 @@
       treatment:'If stable: antiarrhythmic therapy. If unstable: synchronized cardioversion (ACLS tachycardia algorithm).' },
     pvc: { shockable:false, cardiovertible:false, pace:'capture',
       treatment:'Usually benign if infrequent with a structurally normal heart; note frequency and pattern (bigeminy, couplets, multifocal) and evaluate/treat underlying cause if frequent or symptomatic.' },
-    vtpulseless: { shockable:true, cardiovertible:false, pace:'capture',
+    vtpulseless: { shockable:true, cardiovertible:false, pace:'none',
       treatment:'Pulseless arrest — CPR + immediate defibrillation per the ACLS cardiac arrest algorithm.' },
     vfib: { shockable:true, cardiovertible:false, pace:'none',
       treatment:'Pulseless arrest — CPR + immediate defibrillation per the ACLS cardiac arrest algorithm.' },
     asystole: { shockable:false, cardiovertible:false, pace:'capture',
       treatment:'Pulseless arrest — CPR + epinephrine; confirm in a second lead; not a shockable rhythm.' },
-    pea: { shockable:false, cardiovertible:false, pace:'noeffect',
+    pea: { shockable:false, cardiovertible:false, pace:'none',
       treatment:"Pulseless arrest despite organized electrical activity — CPR + epinephrine; search for and treat reversible causes (H's & T's)." }
   });
 
@@ -801,8 +801,8 @@
   let hrDisplay = null;
 
   /* Pacing outcome depends on the underlying rhythm (see `pace` above):
-     captured — paced wide QRS with a pulse; 'none' (VF) — spikes over the
-     unchanged rhythm, no pulse; 'noeffect' (PEA) — nothing changes. */
+     captured — paced wide QRS with a pulse; 'none' — spikes drawn over the
+     unchanged rhythm, which keeps its own rate and pulse status. */
   function paceMode(){ return pacing ? (RHYTHMS[currentId].pace || 'capture') : 'off'; }
   function isCaptured(){ return paceMode()==='capture'; }
 
@@ -815,22 +815,29 @@
     return !isCaptured() && (currentId==='vfib' || currentId==='asystole');
   }
 
+  /* Returns {draw, detect}: `draw` is the trace shown; `detect` is what the
+     heart-rate counter sees. Non-capturing pacer spikes are drawn but not
+     counted, so the displayed HR stays the patient's own rate. */
   function currentSample(t){
     const mode = paceMode();
     const period = 60000/pacerRate;
-    if (mode==='capture') return W.cycleSample(t, period, [{t:'spike',c:-35},{t:'qrs',c:0,w:true}]);
+    if (mode==='capture'){
+      const v = W.cycleSample(t, period, [{t:'spike',c:-35},{t:'qrs',c:0,w:true}]);
+      return {draw:v, detect:v};
+    }
     const v = RHYTHMS[currentId].sample(t, currentRate, rhythmState);
-    if (mode==='none') return v + W.cycleSample(t, period, [{t:'spike',c:0}]);
-    return v;
+    if (mode==='none') return {draw: v + W.cycleSample(t, period, [{t:'spike',c:0}]), detect:v};
+    return {draw:v, detect:v};
   }
 
   function stepSample(){
     simTime += SAMPLE_INTERVAL;
-    const v = currentSample(simTime);
+    const smp = currentSample(simTime);
+    const v = smp.draw, dv = smp.detect;
 
     const suppressBeat = beatsSuppressed();
     if (!suppressBeat){
-      if (lastSampleVal < THRESHOLD && v >= THRESHOLD && (simTime-lastRTime) > REFRACTORY){
+      if (lastSampleVal < THRESHOLD && dv >= THRESHOLD && (simTime-lastRTime) > REFRACTORY){
         if (lastRTime > -9999){
           const rr = simTime-lastRTime;
           rrHistory.push(rr);
@@ -841,7 +848,7 @@
         onBeat();
       }
     }
-    lastSampleVal = v;
+    lastSampleVal = dv;
 
     ecgBuffer[ecgWriteIndex] = v;
     ecgBuffer[(ecgWriteIndex+GAP)%N] = null;
@@ -1258,12 +1265,10 @@
             treatment:'Ventricular pacing — confirm mechanical capture with a pulse check; continue treating the underlying bradyarrhythmia.' };
     } else if (mode==='none'){
       const u = RHYTHMS[currentId];
-      r = { label:u.label+' — pacer firing, NO capture', pulse:u.pulse,
-            treatment:'Pacing does not capture ventricular fibrillation. Stop pacing; CPR + immediate defibrillation per the ACLS cardiac arrest algorithm.' };
-    } else if (mode==='noeffect'){
-      const u = RHYTHMS[currentId];
-      r = { label:u.label+' — pacing has no effect', pulse:u.pulse,
-            treatment:'Pacing is not indicated for PEA. '+u.treatment };
+      const why = (currentId==='pea')
+        ? 'Pacing is not indicated for PEA and does not restore a pulse. '
+        : 'Pacing does not capture a pulseless ventricular rhythm. Stop pacing. ';
+      r = { label:u.label+' — pacer firing, NO capture', pulse:u.pulse, treatment: why + u.treatment };
     } else {
       r = RHYTHMS[currentId];
     }
