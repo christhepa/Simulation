@@ -365,78 +365,7 @@
     margin-bottom:16px;
   }
 
-  /* ---------------- Stages panel ---------------- */
-  .stage-progress{
-    font-size:10.5px;
-    color:var(--text-dim);
-    letter-spacing:.04em;
-    margin-bottom:6px;
-  }
-  .stage-indicator{
-    font-size:12.5px;
-    font-weight:700;
-    color:#e6e8ea;
-    background:#101214;
-    border:1px solid #34383c;
-    border-radius:6px;
-    padding:8px 10px;
-    margin-bottom:6px;
-    min-height:17px;
-    line-height:1.35;
-  }
-  .stage-note{
-    font-size:11.5px;
-    color:var(--text-dim);
-    line-height:1.5;
-    background:#1e2023;
-    border:1px solid #2a2d31;
-    border-radius:6px;
-    padding:8px 10px;
-    margin-bottom:8px;
-    min-height:16px;
-  }
-  #stageList{margin-bottom:2px;}
-  .stage-row{
-    display:flex;
-    align-items:stretch;
-    gap:6px;
-    background:#101214;
-    border:1px solid #34383c;
-    border-radius:5px;
-    padding:7px;
-    margin-bottom:6px;
-  }
-  .stage-row-num{
-    flex:none;
-    width:16px;
-    padding-top:5px;
-    text-align:center;
-    font-size:11px;
-    font-weight:700;
-    color:var(--accent);
-  }
-  .stage-row-fields{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;}
-  .stage-row-label,.stage-row-note{
-    width:100%;
-    background:#181a1c;
-    color:#e6e8ea;
-    border:1px solid #34383c;
-    border-radius:4px;
-    padding:5px 6px;
-    font-family:inherit;
-    box-sizing:border-box;
-  }
-  .stage-row-label{font-size:12px;}
-  .stage-row-note{font-size:11px;color:#c7cbd1;resize:vertical;min-height:32px;line-height:1.4;}
-  .stage-row-summary{font-size:10px;color:var(--text-dim);padding:0 1px;line-height:1.4;}
-  .stage-row-btns{flex:none;display:flex;flex-direction:column;gap:4px;width:22px;}
-  .stage-row-btns button{
-    flex:none;
-    width:100%;
-    padding:3px 0;
-    font-size:10px;
-    line-height:1.2;
-  }
+  /* Stages panel styles come from sim-stages.js */
 
   /* ---------------- Student display role ----------------
      Opened from the instructor window with ?role=display. Shows only the
@@ -649,6 +578,7 @@
 
 <script src="ekg-waveforms.js?v=20261203a"></script>
 <script src="sim-sync.js?v=20261203a"></script>
+<script src="sim-stages.js?v=20261203b"></script>
 <script>
 (function(){
   'use strict';
@@ -1125,15 +1055,6 @@
   const openDisplayBtn = document.getElementById('openDisplayBtn');
   const displayStatusEl = document.getElementById('displayStatus');
 
-  const stageProgressEl = document.getElementById('stageProgress');
-  const stageIndicatorEl = document.getElementById('stageIndicator');
-  const stageNoteEl = document.getElementById('stageNote');
-  const prevStageBtn = document.getElementById('prevStageBtn');
-  const nextStageBtn = document.getElementById('nextStageBtn');
-  const resetStageBtn = document.getElementById('resetStageBtn');
-  const addStageBtn = document.getElementById('addStageBtn');
-  const stageListEl = document.getElementById('stageList');
-  const clearStagesBtn = document.getElementById('clearStagesBtn');
 
   const laneSpo2 = document.getElementById('laneSpo2');
   const laneArt = document.getElementById('laneArt');
@@ -1523,34 +1444,13 @@
      inputs/checkboxes a facilitator would set manually and dispatches
      the same events those controls already listen for, so all
      existing display/variable-sync logic is reused rather than
-     duplicated here.
+     duplicated here. The stage list itself (save, step, reorder)
+     is shared with Vent-Sim in sim-stages.js.
   --------------------------------------------------------------- */
-  const STAGES_STORAGE_KEY = 'monitorSimStages';
-
-  let currentStageIndex = 0;
-
-  function loadStages(){
-    try{
-      const raw = localStorage.getItem(STAGES_STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }catch(e){ return []; }
-  }
-  function saveStages(){
-    try{ localStorage.setItem(STAGES_STORAGE_KEY, JSON.stringify(stages)); }catch(e){ /* ignore storage errors */ }
-  }
-
-  let stages = loadStages();
-
   function dispatchChange(el){ el.dispatchEvent(new Event('change')); }
   function dispatchInput(el){ el.dispatchEvent(new Event('input')); }
 
-  function applyStage(index){
-    if (!stages.length || index<0 || index>=stages.length) return;
-    currentStageIndex = index;
-    const stage = stages[index];
-
+  function applyStage(stage){
     if (syncBPChk.checked){ syncBPChk.checked = false; dispatchChange(syncBPChk); }
 
     rhythmSelect.value = stage.rhythm;
@@ -1614,38 +1514,6 @@
         dispatchInput(tempValueInput);
       }
     }
-
-    refreshStageUI();
-  }
-
-  function refreshStageUI(){
-    if (!stages.length){
-      stageProgressEl.textContent = '';
-      stageIndicatorEl.textContent = 'No stages yet — set the monitor below and click “+ Add Stage.”';
-      stageNoteEl.textContent = '';
-      prevStageBtn.disabled = true;
-      nextStageBtn.disabled = true;
-      resetStageBtn.disabled = true;
-      return;
-    }
-    if (currentStageIndex >= stages.length) currentStageIndex = stages.length-1;
-    const stage = stages[currentStageIndex];
-    stageProgressEl.textContent = 'Stage '+(currentStageIndex+1)+' of '+stages.length;
-    stageIndicatorEl.textContent = stage.label;
-    stageNoteEl.textContent = stage.note || '';
-    prevStageBtn.disabled = currentStageIndex<=0;
-    nextStageBtn.disabled = currentStageIndex>=stages.length-1;
-    resetStageBtn.disabled = false;
-  }
-
-  function nextStage(){
-    if (currentStageIndex < stages.length-1) applyStage(currentStageIndex+1);
-  }
-  function prevStage(){
-    if (currentStageIndex>0) applyStage(currentStageIndex-1);
-  }
-  function resetToStage1(){
-    if (stages.length) applyStage(0);
   }
 
   function stageSummary(stage){
@@ -1660,10 +1528,8 @@
     return parts.join(' • ');
   }
 
-  function addStageFromCurrent(){
-    const stage = {
-      label: 'Stage '+(stages.length+1),
-      note: '',
+  function captureStage(){
+    return {
       rhythm: currentId,
       rate: (RHYTHMS[currentId].rateLabel ? currentRate : null),
       nibp: { enabled: nibpEnabled, sbp: nibpSBP, dbp: nibpDBP },
@@ -1672,89 +1538,7 @@
       co2: { enabled: co2Enabled, value: co2Value, rr: co2RR },
       temp: { enabled: tempEnabled, value: tempValue }
     };
-    stages.push(stage);
-    saveStages();
-    renderStageList();
-    if (stages.length===1) currentStageIndex = 0;
-    refreshStageUI();
   }
-
-  function renderStageList(){
-    stageListEl.innerHTML = '';
-    stages.forEach(function(stage,i){
-      const row = document.createElement('div');
-      row.className = 'stage-row';
-      row.innerHTML =
-        '<span class="stage-row-num">'+(i+1)+'</span>'+
-        '<div class="stage-row-fields">'+
-          '<input type="text" class="stage-row-label" value="'+escapeAttr(stage.label)+'">'+
-          '<div class="stage-row-summary">'+escapeHtml(stageSummary(stage))+'</div>'+
-          '<textarea class="stage-row-note" placeholder="Facilitator note (optional)">'+escapeHtml(stage.note||'')+'</textarea>'+
-        '</div>'+
-        '<div class="stage-row-btns">'+
-          '<button type="button" class="mv-up" title="Move up">↑</button>'+
-          '<button type="button" class="mv-down" title="Move down">↓</button>'+
-          '<button type="button" class="rm" title="Remove stage">✕</button>'+
-        '</div>';
-      const labelInput = row.querySelector('.stage-row-label');
-      const noteInput = row.querySelector('.stage-row-note');
-      labelInput.addEventListener('input', function(){
-        stage.label = labelInput.value;
-        saveStages();
-        refreshStageUI();
-      });
-      noteInput.addEventListener('input', function(){
-        stage.note = noteInput.value;
-        saveStages();
-        refreshStageUI();
-      });
-      row.querySelector('.mv-up').addEventListener('click', function(){ moveStage(i,-1); });
-      row.querySelector('.mv-down').addEventListener('click', function(){ moveStage(i,1); });
-      row.querySelector('.rm').addEventListener('click', function(){ removeStage(i); });
-      stageListEl.appendChild(row);
-    });
-  }
-
-  function moveStage(i, dir){
-    const j = i+dir;
-    if (j<0 || j>=stages.length) return;
-    const tmp = stages[i];
-    stages[i] = stages[j];
-    stages[j] = tmp;
-    saveStages();
-    renderStageList();
-    if (currentStageIndex===i) currentStageIndex=j;
-    else if (currentStageIndex===j) currentStageIndex=i;
-    refreshStageUI();
-  }
-  function removeStage(i){
-    stages.splice(i,1);
-    saveStages();
-    renderStageList();
-    if (currentStageIndex>=stages.length) currentStageIndex = Math.max(0, stages.length-1);
-    refreshStageUI();
-  }
-  function clearAllStages(){
-    if (!stages.length) return;
-    stages = [];
-    saveStages();
-    renderStageList();
-    currentStageIndex = 0;
-    refreshStageUI();
-  }
-
-  function escapeHtml(s){
-    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  }
-  function escapeAttr(s){
-    return escapeHtml(s).replace(/"/g,'&quot;');
-  }
-
-  prevStageBtn.addEventListener('click', prevStage);
-  nextStageBtn.addEventListener('click', nextStage);
-  resetStageBtn.addEventListener('click', resetToStage1);
-  addStageBtn.addEventListener('click', addStageFromCurrent);
-  clearStagesBtn.addEventListener('click', clearAllStages);
 
   /* ---------------------------------------------------------------
      Instructor → student display sync (BroadcastChannel)
@@ -1839,8 +1623,13 @@
   dispatchChange(co2EnableChk);
   dispatchChange(tempEnableChk);
 
-  renderStageList();
-  refreshStageUI();
+  SimStages({
+    storageKey: 'monitorSimStages',
+    capture: captureStage,
+    apply: applyStage,
+    summary: stageSummary,
+    emptyText: 'No stages yet — set the monitor below and click “+ Add Stage.”'
+  });
   requestAnimationFrame(loop);
 
 })();

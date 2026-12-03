@@ -365,19 +365,7 @@
   .pg .v.bad{color:#ff7b72;}
   .abg-out{background:#101214;border:1px solid #34383c;border-radius:6px;padding:8px 10px;font-size:12px;line-height:1.55;display:none;margin-bottom:8px;}
 
-  /* Stages panel (same pattern as Monitor-Sim) */
-  .stage-progress{font-size:10.5px;color:var(--text-dim);letter-spacing:.04em;margin-bottom:6px;}
-  .stage-indicator{font-size:12.5px;font-weight:700;color:#e6e8ea;background:#101214;border:1px solid #34383c;border-radius:6px;padding:8px 10px;margin-bottom:6px;min-height:17px;line-height:1.35;}
-  .stage-note{font-size:11.5px;color:var(--text-dim);line-height:1.5;background:#1e2023;border:1px solid #2a2d31;border-radius:6px;padding:8px 10px;margin-bottom:8px;min-height:16px;}
-  .stage-row{display:flex;align-items:stretch;gap:6px;background:#101214;border:1px solid #34383c;border-radius:5px;padding:7px;margin-bottom:6px;}
-  .stage-row-num{flex:none;width:16px;padding-top:5px;text-align:center;font-size:11px;font-weight:700;color:var(--accent);}
-  .stage-row-fields{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;}
-  .stage-row-label,.stage-row-note{width:100%;background:#181a1c;color:#e6e8ea;border:1px solid #34383c;border-radius:4px;padding:5px 6px;font-family:inherit;box-sizing:border-box;}
-  .stage-row-label{font-size:12px;}
-  .stage-row-note{font-size:11px;color:#c7cbd1;resize:vertical;min-height:32px;line-height:1.4;}
-  .stage-row-summary{font-size:10px;color:var(--text-dim);padding:0 1px;line-height:1.4;}
-  .stage-row-btns{flex:none;display:flex;flex-direction:column;gap:4px;width:22px;}
-  .controls .stage-row-btns button{flex:none;width:100%;padding:3px 0;font-size:10px;line-height:1.2;margin:0;}
+  /* Stages panel styles come from sim-stages.js */
 
   /* Student display role */
   body.display-role .controls,
@@ -654,6 +642,7 @@
 </div><!-- /appMain -->
 
 <script src="sim-sync.js?v=20261203a"></script>
+<script src="sim-stages.js?v=20261203b"></script>
 <script>
 (function(){
   'use strict';
@@ -1910,14 +1899,10 @@
   /* ===============================================================
      STAGES — facilitator-built scenario progression
   =============================================================== */
-  const STAGES_KEY = 'ventSimStages';
-  let stages = [];
-  let stageIdx = 0;
-  function loadStages(){ try{ const r=localStorage.getItem(STAGES_KEY); const p=r?JSON.parse(r):[]; return Array.isArray(p)?p:[]; }catch(e){ return []; } }
-  function saveStages(){ try{ localStorage.setItem(STAGES_KEY, JSON.stringify(stages)); }catch(e){} }
-  function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+  // The stage list itself (save, step, reorder) is shared with Monitor-Sim
+  // in sim-stages.js; this page supplies what a stage holds.
   function stageSummary(st){
-    const p = st.patient;
+    const p = st.patient || {};
     const sc = SCENARIOS[p.scenario];
     const parts = [sc ? sc.label : 'Custom', 'C '+p.C, 'R '+p.Ri+'/'+p.Re];
     if (p.rrPt>0) parts.push('pt RR '+p.rrPt);
@@ -1926,10 +1911,7 @@
     if (st.vent) parts.push('vent: '+st.vent.mode);
     return parts.join(' • ');
   }
-  function applyStage(i){
-    if (i<0 || i>=stages.length) return;
-    stageIdx = i;
-    const st = stages[i];
+  function applyStage(st){
     const keep = {sex:PT.sex, heightIn:PT.heightIn};
     Object.assign(PT, PT_BASE, st.patient, keep);
     syncFieldsFromPT();
@@ -1938,57 +1920,20 @@
       ventAction('setSettings', v);
       if (mode !== S.mode) ventAction('setMode', mode);
     }
-    refreshStageUI();
     broadcastState();
   }
-  function refreshStageUI(){
-    const prog=$('stageProgress'), ind=$('stageIndicator'), note=$('stageNote');
-    if (!stages.length){
-      prog.textContent=''; ind.textContent='No stages yet — set the patient below and click “+ Add Stage.”'; note.textContent='';
-      $('prevStageBtn').disabled=true; $('nextStageBtn').disabled=true; $('resetStageBtn').disabled=true; return;
-    }
-    if (stageIdx>=stages.length) stageIdx=stages.length-1;
-    const st=stages[stageIdx];
-    prog.textContent='Stage '+(stageIdx+1)+' of '+stages.length; ind.textContent=st.label; note.textContent=st.note||'';
-    $('prevStageBtn').disabled = stageIdx<=0; $('nextStageBtn').disabled = stageIdx>=stages.length-1; $('resetStageBtn').disabled=false;
-  }
-  function renderStageList(){
-    const list=$('stageList'); list.innerHTML='';
-    stages.forEach((st,i)=>{
-      const row=document.createElement('div'); row.className='stage-row';
-      row.innerHTML='<span class="stage-row-num">'+(i+1)+'</span><div class="stage-row-fields">'+
-        '<input type="text" class="stage-row-label" value="'+esc(st.label)+'">'+
-        '<div class="stage-row-summary">'+esc(stageSummary(st))+'</div>'+
-        '<textarea class="stage-row-note" placeholder="Facilitator note (optional)">'+esc(st.note||'')+'</textarea></div>'+
-        '<div class="stage-row-btns"><button type="button" class="u" title="Move up">↑</button><button type="button" class="d" title="Move down">↓</button><button type="button" class="r" title="Remove stage">✕</button></div>';
-      row.querySelector('.stage-row-label').addEventListener('input', e=>{ st.label=e.target.value; saveStages(); refreshStageUI(); });
-      row.querySelector('.stage-row-note').addEventListener('input', e=>{ st.note=e.target.value; saveStages(); refreshStageUI(); });
-      row.querySelector('.u').addEventListener('click', ()=>moveStage(i,-1));
-      row.querySelector('.d').addEventListener('click', ()=>moveStage(i,1));
-      row.querySelector('.r').addEventListener('click', ()=>{ stages.splice(i,1); saveStages(); renderStageList(); refreshStageUI(); });
-      list.appendChild(row);
-    });
-  }
-  function moveStage(i,d){
-    const j=i+d; if (j<0||j>=stages.length) return;
-    const t=stages[i]; stages[i]=stages[j]; stages[j]=t;
-    if (stageIdx===i) stageIdx=j; else if (stageIdx===j) stageIdx=i;
-    saveStages(); renderStageList(); refreshStageUI();
-  }
   function wireStages(){
-    stages = loadStages();
-    $('addStageBtn').addEventListener('click', ()=>{
-      const p = Object.assign({}, PT); delete p.sex; delete p.heightIn;
-      const sc = SCENARIOS[PT.scenario];
-      stages.push({ label:(sc ? sc.label : 'Stage '+(stages.length+1)), note:'', patient:p, vent: $('stageInclVent').checked ? Object.assign({}, S) : null });
-      if (stages.length===1) stageIdx=0;
-      saveStages(); renderStageList(); refreshStageUI();
+    SimStages({
+      storageKey: 'ventSimStages',
+      capture: ()=>{
+        const p = Object.assign({}, PT); delete p.sex; delete p.heightIn;
+        return { patient:p, vent: $('stageInclVent').checked ? Object.assign({}, S) : null };
+      },
+      newLabel: n=>{ const sc = SCENARIOS[PT.scenario]; return sc ? sc.label : 'Stage '+n; },
+      apply: applyStage,
+      summary: stageSummary,
+      emptyText: 'No stages yet — set the patient below and click “+ Add Stage.”'
     });
-    $('prevStageBtn').addEventListener('click', ()=>{ if (stageIdx>0) applyStage(stageIdx-1); });
-    $('nextStageBtn').addEventListener('click', ()=>{ if (stageIdx<stages.length-1) applyStage(stageIdx+1); });
-    $('resetStageBtn').addEventListener('click', ()=>applyStage(0));
-    $('clearStagesBtn').addEventListener('click', ()=>{ stages=[]; stageIdx=0; saveStages(); renderStageList(); refreshStageUI(); });
-    renderStageList(); refreshStageUI();
   }
 
   /* ===============================================================
