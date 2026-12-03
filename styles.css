@@ -241,11 +241,6 @@
   .order-picker{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;}
   .order-picker .order-picker-field{flex:1;min-width:240px;}
   .order-picker label{display:block;font-size:11.5px;font-weight:700;color:var(--ink-dim);text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px;}
-  .order-select{
-    width:100%;border:1px solid var(--border-strong);border-radius:6px;padding:8px 9px;
-    font-family:inherit;font-size:13px;color:var(--ink);background:var(--panel);cursor:pointer;
-  }
-  .order-select:focus{outline:2px solid var(--teal);outline-offset:1px;}
   .order-add-btn{flex-shrink:0;}
   .order-add-btn:disabled{opacity:.4;cursor:not-allowed;}
   /* Multi-select checklist picker */
@@ -357,7 +352,6 @@
     letter-spacing:.05em;margin:0 0 9px;padding-bottom:5px;border-bottom:1px solid var(--border);
   }
   /* Order & results table — one format for current and prior records alike */
-  .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}
   /* Uniform column widths across every results table on the page.
      col-item is auto so it absorbs remaining space; the other three
      are fixed so they match across Labs / Imaging / Procedures / Meds. */

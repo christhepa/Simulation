@@ -2,8 +2,9 @@
    EKG WAVEFORMS — shared by Monitor-Sim.html and Telemetry-Sim.html
    -------------------------------------------------------------------------
    One rhythm engine for both monitors, so a fix here shows up in both.
-   (The EKG Rhythm Trainer, 12-Lead Trainer and EMR-Sim use the separate,
-   more detailed 12-lead engine.)
+   (The 12-Lead Trainer and EMR-Sim share the more detailed engine in
+   ekg12-engine.js; the EKG Rhythm Trainer has its own engine built into
+   its page.)
 
    Each rhythm is a function of time t (ms) and rate (bpm) that returns the
    voltage of one lead at that instant, built from smooth bumps for the P,
@@ -12,10 +13,11 @@
    bed or monitor has its own independent tracing.
 
    window.EKGWave = {
-     RHYTHM_BASE  — clinical set: label, group, pulse, rate limits, sample()
-     buildRhythms(extra) — copy of RHYTHM_BASE with per-tool fields merged in
+     buildRhythms(extra) — the clinical rhythm set (label, group, pulse,
+                           rate limits, sample()) with per-tool fields merged in
      clampRate(r, value) — keeps a typed rate inside that rhythm's limits
-     spikeShape  — pacemaker spike, for the Monitor's pacer
+     cycleSample(t, cycleLen, events) — repeating beats; the Monitor uses it
+                           to draw its pacer spikes and paced complexes
    }
    ========================================================================= */
 (function(){
@@ -193,6 +195,5 @@
     return Math.max(r.minRate, Math.min(r.maxRate, Math.round(v)));
   }
 
-  window.EKGWave = { RHYTHM_BASE:RHYTHM_BASE, buildRhythms:buildRhythms, clampRate:clampRate,
-                     cycleSample:cycleSample, spikeShape:spikeShape };
+  window.EKGWave = { buildRhythms:buildRhythms, clampRate:clampRate, cycleSample:cycleSample };
 })();

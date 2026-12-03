@@ -76,20 +76,6 @@
     min-height:640px;
     box-shadow:0 2px 0 rgba(255,255,255,0.03) inset, 0 8px 24px rgba(0,0,0,.4);
   }
-  .device-brandbar{
-    display:flex;
-    justify-content:space-between;
-    align-items:center;
-    padding:2px 8px 8px;
-    font-size:10px;
-    letter-spacing:.14em;
-    color:#8d8266;
-    border-bottom:2px solid var(--accent);
-    margin-bottom:8px;
-  }
-  .device-brandbar b{color:#cfcabb;letter-spacing:.18em;}
-
-  /* ---------------- Zoll unit (white/blue case) ---------------- */
   .zoll-unit{
     flex:1;
     display:flex;
@@ -233,18 +219,6 @@
   .softkey.sync-softkey:hover{background:#101214;color:#8fa0a8;}
   .softkey.sync-softkey.active{background:#173a2e;color:#7dffb0;}
 
-  .zoll-base{
-    display:flex;align-items:center;justify-content:center;
-    padding:8px 22px 10px;margin-top:6px;
-    background:linear-gradient(180deg,#d9dde1,#c3c8cd);
-    border-radius:0 0 10px 10px;
-    border-top:1px solid #aab0b6;
-  }
-  .zoll-wordmark{
-    font-family:Arial,Helvetica,sans-serif;font-weight:800;font-style:italic;
-    font-size:18px;letter-spacing:.02em;color:#2b6bab;
-  }
-
   /* ---------------- panel collapse toggle ---------------- */
   .panel-toggle{
     flex-shrink:0;
@@ -354,16 +328,6 @@
     line-height:1.5;
     color:#c7cbd1;
   }
-  .howto{
-    font-size:11.5px;
-    color:var(--text-dim);
-    line-height:1.5;
-    background:#1e2023;
-    border:1px solid #2a2d31;
-    border-radius:6px;
-    padding:10px;
-    margin-bottom:16px;
-  }
 
   /* Stages panel styles come from sim-stages.js */
 
@@ -381,7 +345,6 @@
     .controls{width:100%;}
     .controls.collapsed{width:100%;max-height:0;padding-top:0;padding-bottom:0;overflow:hidden;}
     .device{min-height:460px;}
-    .zoll-base{display:none;}
     .lane-value .lv-main{font-size:24px;}
     .lane-value .lv-sub{font-size:15px;}
     .temp-corner .temp-main{font-size:22px;}
@@ -733,8 +696,23 @@
 
   /* Pacing outcome depends on the underlying rhythm (see `pace` above):
      captured — paced wide QRS with a pulse; 'none' — spikes drawn over the
-     unchanged rhythm, which keeps its own rate and pulse status. */
-  function paceMode(){ return pacing ? (RHYTHMS[currentId].pace || 'capture') : 'off'; }
+     unchanged rhythm, which keeps its own rate and pulse status;
+     'inhibit' — demand pacing: the patient's own ventricular rate is at or
+     above the pacer rate, so the pacer senses every beat and does not fire
+     (no spikes; the patient's rhythm, rate and pulse are unchanged). */
+  function intrinsicVentRate(){
+    const r = RHYTHMS[currentId];
+    if (!r.rateLabel) return 0;                       // VF, asystole: nothing to sense
+    // Wenckebach (4:3) and Mobitz II (4:3) set the atrial rate; 3 of 4 P waves conduct.
+    if (currentId==='wenckebach' || currentId==='mobitz2') return currentRate*3/4;
+    return currentRate;
+  }
+  function paceMode(){
+    if (!pacing) return 'off';
+    const m = RHYTHMS[currentId].pace || 'capture';
+    if (m==='capture' && intrinsicVentRate() >= pacerRate) return 'inhibit';
+    return m;
+  }
   function isCaptured(){ return paceMode()==='capture'; }
 
   function currentPulseOk(){
@@ -1169,6 +1147,7 @@
     if (!r.rateLabel) return;
     if (rateInput.value.trim()==='') return;   // still typing
     currentRate = W.clampRate(r, rateInput.value);
+    if (pacing) refreshLabelAndPanels();        // demand pacer may start or stop capturing
   });
   rateInput.addEventListener('change', ()=>{
     if (RHYTHMS[currentId].rateLabel) rateInput.value = currentRate;
@@ -1191,6 +1170,10 @@
         ? 'Pacing is not indicated for PEA and does not restore a pulse. '
         : 'Pacing does not capture a pulseless ventricular rhythm. Stop pacing. ';
       r = { label:u.label+' — pacer firing, NO capture', pulse:u.pulse, treatment: why + u.treatment };
+    } else if (mode==='inhibit'){
+      const u = RHYTHMS[currentId];
+      r = { label:u.label+' — demand pacer on ('+pacerRate+' ppm), inhibited', pulse:u.pulse,
+            treatment:'The patient\'s own ventricular rate ('+Math.round(intrinsicVentRate())+'/min) is at or above the pacer rate, so the pacer senses each beat and does not fire. Pacing does not treat a fast rhythm. '+u.treatment };
     } else {
       r = RHYTHMS[currentId];
     }

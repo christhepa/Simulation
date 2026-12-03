@@ -143,7 +143,6 @@ function build(spec){
   return E;
 }
 function axisWord(d){ if(d>=-30&&d<=90) return 'normal axis'; if(d<-30&&d>=-90) return 'left axis deviation'; if(d>90&&d<=180) return 'right axis deviation'; return 'extreme axis'; }
-function measure(spec){ const E=build(spec); return computeTruth(E).m; }
 /* Machine-style measurements printed on the tracing and listed in the report.
    Rate is the set (average) rate so it matches case reports exactly; for
    Wenckebach the conducted ventricular rate is measured from the beats. */
@@ -191,9 +190,8 @@ function patternFor(rate){ return rate<60 ? 'sinusBrady' : (rate>100 ? 'sinusTac
 window.EKGEngine = {
   patterns: ()=>RH_LIST.map(r=>({id:r.id, name:r.name, group:r.g, rate:r.rate.slice()})),
   groups: ()=>{ const g=[]; RH_LIST.forEach(r=>{ if(g.indexOf(r.g)<0) g.push(r.g); }); return g; },
-  has: id=>!!RH[id],
   name: id=>RH[id] ? RH[id].name : id,
-  normSpec, measure, measurementLines, autoRead, toDataURL, patternFor, newSeed
+  normSpec, measurementLines, autoRead, toDataURL, patternFor, newSeed
 };
 })();
 
@@ -2965,11 +2963,21 @@ window.EKGEngine = {
     saveStoredState();
   }
 
-  function removeCustomPatient(patientId){
-    STATE.customPatients = STATE.customPatients.filter(function(p){ return p.id!==patientId; });
+  /* Removes everything this browser holds for one patient. Used by both
+     delete paths (built-in and custom) so no data is left behind. */
+  function purgePatientData(patientId){
     delete STATE.notes[patientId];
     delete STATE.orders[patientId];
     delete STATE.orderCart[patientId];
+    delete STATE.vitals[patientId];
+    delete STATE.io[patientId];
+    delete STATE.labOverrides[patientId];
+    delete STATE.patientOverrides[patientId];
+  }
+
+  function removeCustomPatient(patientId){
+    STATE.customPatients = STATE.customPatients.filter(function(p){ return p.id!==patientId; });
+    purgePatientData(patientId);
     reindexPatients();
     if (STATE.currentPatientId===patientId){
       STATE.currentPatientId = null;
@@ -4087,11 +4095,7 @@ window.EKGEngine = {
       removeCustomPatient(p.id);
     } else {
       STATE.deletedPatientIds = (STATE.deletedPatientIds||[]).concat([p.id]);
-      delete STATE.notes[p.id];
-      delete STATE.orders[p.id];
-      delete STATE.orderCart[p.id];
-      delete STATE.labOverrides[p.id];
-      delete STATE.patientOverrides[p.id];
+      purgePatientData(p.id);
       saveStoredState();
     }
     reindexPatients();
@@ -4433,15 +4437,6 @@ window.EKGEngine = {
     return { notes: studentNotes, orders: studentOrders, vitals: studentVitals, io: studentIO, outsideLabs: outsideLabs };
   }
 
-  function exportCategoryLabel(o){
-    return ({lab:'Lab', imaging:'Imaging', procedure:'Procedure', medication:'Medication', diet:'Diet'})[o.category] || 'Order';
-  }
-  function exportStatusText(o){
-    if (o.status!=='resulted') return 'Pending';
-    if (o.category==='diet') return 'Active';
-    return orderStatusText(o);
-  }
-
   /* ---------- PDF content ---------- */
   function buildSubmissionPdf(p, studentName){
     const work = collectStudentWork(p);
@@ -4510,8 +4505,8 @@ window.EKGEngine = {
       doc.table(
         [{label:'#', w:0.06},{label:'Ordered', w:0.20},{label:'Type', w:0.13},{label:'Order', w:0.43},{label:'Status', w:0.18}],
         work.orders.map(function(o, i){
-          const st = exportStatusText(o);
-          return { cells:[String(i+1), fmtDateTime(o.orderedAt), exportCategoryLabel(o), o.label, st],
+          const st = orderStatusText(o, STATE.orders[p.id]);
+          return { cells:[String(i+1), fmtDateTime(o.orderedAt), orderCategoryLabel(o), o.label, st],
                    colors:[null,null,null,null, o.critical ? '#c8102e' : (o.status==='resulted' ? '#2e7d32' : '#a9700f')],
                    bold:[false,false,false,false,true] };
         })
@@ -4520,9 +4515,9 @@ window.EKGEngine = {
       /* 3. Results */
       doc.section('3. Results & Order Details');
       work.orders.forEach(function(o, i){
-        const meta = exportCategoryLabel(o)+'  ·  ordered '+fmtDateTime(o.orderedAt)+
+        const meta = orderCategoryLabel(o)+'  ·  ordered '+fmtDateTime(o.orderedAt)+
                      (o.status==='resulted' && o.resultAt ? '  ·  resulted '+fmtDateTime(o.resultAt) : '')+
-                     '  ·  '+exportStatusText(o);
+                     '  ·  '+orderStatusText(o, STATE.orders[p.id]);
         doc.subhead((i+1)+'. '+o.label, meta, 40);
         if (o.status!=='resulted' || !o.result){
           doc.para('Result pending at time of export.', {color:'#a9700f'});
@@ -4940,14 +4935,23 @@ window.EKGEngine = {
     return STATE.orderCart[patientId];
   }
 
-  const ORDER_DOMAIN_LABEL = { lab:'Lab', img:'Imaging', proc:'Procedure', med:'Med' };
+  /* Category wording, singular and plural, used by every order label. */
+  const ORDER_CATEGORY_LABELS = {
+    lab:        { one:'Lab',        many:'Labs' },
+    imaging:    { one:'Imaging',    many:'Imaging' },
+    procedure:  { one:'Procedure',  many:'Procedures' },
+    diet:       { one:'Diet',       many:'Diet' },
+    medication: { one:'Medication', many:'Medications' }
+  };
+  /* Order-picker prefix -> order category */
+  const PLACE_CATEGORY = { lab:'lab', img:'imaging', proc:'procedure', diet:'diet', med:'medication' };
 
   function renderOrderCartHtml(patientId){
     const cart = getOrderCart(patientId);
     if (!cart.length) return '<div class="order-cart-empty">No orders staged yet. Check one or more items above and add them to the list, then sign them below.</div>';
     return cart.map(function(entry, i){
       return '<div class="order-cart-item">'+
-        '<span class="order-cart-domain">'+escapeHtml(ORDER_DOMAIN_LABEL[entry.domain]||entry.domain)+'</span>'+
+        '<span class="order-cart-domain">'+escapeHtml(orderCategoryLabel({category:PLACE_CATEGORY[entry.domain]}))+'</span>'+
         '<span class="order-cart-label">'+escapeHtml(entry.label)+'</span>'+
         '<button class="order-cart-remove" type="button" data-cart-remove="'+i+'" aria-label="Remove '+escapeHtml(entry.label)+' from order list">Remove</button>'+
         '</div>';
@@ -5020,7 +5024,6 @@ window.EKGEngine = {
       diet: buildDietOrderGroups(),
       med:  buildMedicationOrderGroups()
     };
-    const PLACE_CATEGORY = { lab:'lab', img:'imaging', proc:'procedure', diet:'diet', med:'medication' };
 
     function findCatalogItem(prefix, id){
       const groups = CATALOG_BY_PREFIX[prefix] || [];
@@ -5560,14 +5563,26 @@ window.EKGEngine = {
     };
   }
 
+  /* ORDER LABELS — the one source for order category and status wording on
+     every screen (order list, history, Imaging tab) and in the PDF export. */
   function orderCategoryLabel(o){
-    return o.category==='lab' ? 'Lab'
-      : o.category==='imaging' ? 'Imaging'
-      : o.category==='procedure' ? 'Procedure' : 'Medication';
+    const c = ORDER_CATEGORY_LABELS[o.category];
+    return c ? c.one : 'Order';
   }
-
-  function orderStatusText(o){
+  /* The newest resulted diet order is the current one (as on the
+     Medications tab); older ones are superseded. `list` is the patient's
+     full order list; without it a diet order reads Active. */
+  function isCurrentDiet(o, list){
+    if (!list) return true;
+    let newest = null;
+    list.forEach(function(x){
+      if (x.category==='diet' && x.status==='resulted' && (!newest || x.orderedAt > newest.orderedAt)) newest = x;
+    });
+    return !newest || newest.id===o.id;
+  }
+  function orderStatusText(o, list){
     if (o.status!=='resulted') return 'Pending';
+    if (o.category==='diet') return isCurrentDiet(o, list) ? 'Active' : 'Superseded';
     if (o.category==='procedure') return 'Completed';
     if (o.category==='medication') return o.critical ? 'Allergy Alert' : 'Active';
     return o.critical ? 'Critical' : 'Resulted';
@@ -5622,12 +5637,9 @@ window.EKGEngine = {
   }
 
   /* Category labels in the order they appear as headings */
-  const ORDER_CATEGORIES = [
-    { cat:'lab',       label:'Labs'        },
-    { cat:'imaging',   label:'Imaging'     },
-    { cat:'procedure', label:'Procedures'  },
-    { cat:'medication',label:'Medications' }
-  ];
+  const ORDER_CATEGORIES = ['lab','imaging','procedure','medication'].map(function(c){
+    return { cat:c, label:ORDER_CATEGORY_LABELS[c].many };
+  });
 
   function renderOrderHistory(p){
     const subHistory = document.getElementById('subHistory');
@@ -5936,7 +5948,6 @@ window.EKGEngine = {
     }).join('');
 
     var intakeTypeOpts = IO_TYPES.intake.map(function(t){ return '<option>'+escapeHtml(t)+'</option>'; }).join('');
-    var outputTypeOpts = IO_TYPES.output.map(function(t){ return '<option>'+escapeHtml(t)+'</option>'; }).join('');
 
     panelIO.innerHTML =
       '<div class="card"><h3>24-Hour Summary</h3>'+
@@ -6101,8 +6112,9 @@ window.EKGEngine = {
       const resulted = o.status==='resulted' && o.result;
       const refs = (resulted && o.result.images) || [];
       const status = resulted
-        ? '<span class="order-status resulted">'+(o.historical?'Outside':'Resulted')+'</span>'
-        : '<span class="order-status pending"><span class="pulse-dot"></span>Pending</span>';
+        ? '<span class="order-status '+(o.critical?'critical':'resulted')+'">'+orderStatusText(o)+'</span>'+
+          (o.historical ? ' <span class="img-study-note">Prior record</span>' : '')
+        : '<span class="order-status pending"><span class="pulse-dot"></span>'+orderStatusText(o)+'</span>';
       const imgs = !resulted ? '<span class="img-study-note">Images will appear when the study results.</span>'
         : (refs.length ? imageThumbsHtml(o, p) : '<span class="img-study-note">Report only — no images on file.</span>');
       const btn = resulted

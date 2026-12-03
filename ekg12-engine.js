@@ -28,11 +28,9 @@ const PAGE_MM = PAGE_S*MM_PER_S;   // 250 mm
 const W_MM = LEFT_MM + PAGE_MM;    // 260 mm
 const H_MM = 150;
 const ROW_BASE = [25, 61, 97, 133];  // isoelectric line of each row (mm from top)
-const ROW_H = 36;
 const LIVE_S = 120;            // length of generated live sequence (s) — a multiple of PAGE_S
 const LAYOUT = [['I','aVR','V1','V4'],['II','aVL','V2','V5'],['III','aVF','V3','V6']];
 const RHY_LEAD = 'II';
-const LEADS = ['I','II','III','aVR','aVL','aVF','V1','V2','V3','V4','V5','V6'];
 
 /* =====================================================================
    RANDOM + NOISE — identical to the copy in trainer-common.js (the Rhythm

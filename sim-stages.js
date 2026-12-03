@@ -10,7 +10,7 @@
    already use this shape, so they load unchanged.
 
    The page supplies the markup (ids below) and calls, once:
-     const stagesCtl = SimStages({
+     SimStages({
        storageKey: 'monitorSimStages',
        capture:   function(){ return {...fields}; },  // current settings
        apply:     function(stage){ ... },              // set the simulator
@@ -185,12 +185,5 @@
     el.add.addEventListener('click', add);
     el.clear.addEventListener('click', clearAll);
     render();
-
-    return {
-      list: function(){ return stages.slice(); },
-      current: function(){ return idx; },
-      go: go,
-      render: render
-    };
   };
 })();

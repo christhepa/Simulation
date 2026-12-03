@@ -103,11 +103,9 @@
 
     return {
       available: !!channel,
-      isDisplay: isDisplay,
       send: send,
       broadcast: broadcast,
-      schedule: schedule,
-      connected: connected
+      schedule: schedule
     };
   };
 })();
