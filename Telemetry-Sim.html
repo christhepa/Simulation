@@ -269,6 +269,7 @@
 </div><!-- /appMain -->
 
 <script src="ekg-waveforms.js?v=20261203a"></script>
+<script src="sim-sync.js?v=20261203a"></script>
 <script>
 (function(){
   'use strict';
@@ -742,15 +743,11 @@
   /* ---------------------------------------------------------------
      Instructor → student display sync (BroadcastChannel)
      The instructor window broadcasts the rhythm, rate and vital-sign
-     settings of every bed after each change. A display window says hello
-     on load (and every 2 s); the instructor answers with the current state.
+     settings of every bed after each change; sim-sync.js handles the
+     channel, hello/catch-up and the connected status.
      Each window runs its own waveform engine, so tracings match in rhythm
      but are not identical frame by frame.
   --------------------------------------------------------------- */
-  const SYNC_CHANNEL = (typeof BroadcastChannel !== 'undefined')
-    ? new BroadcastChannel('sim-telemetry-sync') : null;
-  let lastDisplayHello = 0;
-
   function buildSyncState(){
     return {
       limits: { low: hrLimits.low, high: hrLimits.high },
@@ -760,13 +757,6 @@
       })
     };
   }
-
-  function broadcastState(){
-    if (SYNC_CHANNEL && !IS_DISPLAY){
-      SYNC_CHANNEL.postMessage({ type:'state', state: buildSyncState() });
-    }
-  }
-  function scheduleBroadcast(){ setTimeout(broadcastState, 0); }
 
   function applyRemoteState(s){
     if (!s || !s.tiles) return;
@@ -786,44 +776,17 @@
     });
   }
 
-  if (SYNC_CHANNEL){
-    SYNC_CHANNEL.onmessage = function(e){
-      const m = e.data;
-      if (!m) return;
-      if (IS_DISPLAY){
-        if (m.type === 'state') applyRemoteState(m.state);
-      } else if (m.type === 'hello'){
-        lastDisplayHello = Date.now();
-        broadcastState();
-      }
-    };
-    if (IS_DISPLAY){
-      SYNC_CHANNEL.postMessage({ type:'hello' });
-      setInterval(function(){ SYNC_CHANNEL.postMessage({ type:'hello' }); }, 2000);
-    }
-  }
-
-  if (!IS_DISPLAY){
+  SimSync({
+    channel: 'sim-telemetry-sync',
+    windowName: 'telemetryStudentDisplay',
+    getState: buildSyncState,
+    applyState: applyRemoteState,
+    openButton: openDisplayBtn,
+    statusEl: displayStatusEl,
     // Any control change in the instructor window is broadcast, including
     // changes made through synthetic events and the Reset All button.
-    ['change','input','click'].forEach(function(type){
-      document.addEventListener(type, scheduleBroadcast, true);
-    });
-
-    openDisplayBtn.addEventListener('click', function(){
-      const u = new URL(location.href);
-      u.search = '?role=display';
-      u.hash = '';
-      window.open(u.href, 'telemetryStudentDisplay');
-    });
-
-    setInterval(function(){
-      const connected = (Date.now() - lastDisplayHello) < 5000;
-      displayStatusEl.textContent = connected
-        ? 'Student display connected.'
-        : 'No student display connected.';
-    }, 1000);
-  }
+    watch: document
+  });
 
   function updateClock(){
     const now = new Date();

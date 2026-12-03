@@ -648,6 +648,7 @@
 </div><!-- /appMain -->
 
 <script src="ekg-waveforms.js?v=20261203a"></script>
+<script src="sim-sync.js?v=20261203a"></script>
 <script>
 (function(){
   'use strict';
@@ -1089,7 +1090,7 @@
   }
   function flashScreen(){
     // Instructor window tells any student display to flash too (shock events).
-    if (!IS_DISPLAY && SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type:'flash' });
+    if (!IS_DISPLAY) simSync.send({ type:'flash' });
     const overlay = document.getElementById('flashOverlay');
     overlay.classList.add('active');
     setTimeout(()=>overlay.classList.remove('active'),150);
@@ -1361,7 +1362,7 @@
       selectRhythm('nsr');
       rhythmSelect.value = 'nsr';
       defibStatus.textContent = 'Rhythm converted — reassess pulse.';
-      scheduleBroadcast();
+      simSync.schedule();
     },500);
     charged = false;
     chargeBtn.disabled = false;
@@ -1758,15 +1759,10 @@
   /* ---------------------------------------------------------------
      Instructor → student display sync (BroadcastChannel)
      The instructor window broadcasts a full control-state snapshot after
-     each change. A display window says hello on load (and every 2 s); the
-     instructor answers with the current state, so a display opened late
-     catches up. Each window runs its own waveform engine; only control
-     state and the shock-flash event cross the channel.
+     each change; sim-sync.js handles the channel, hello/catch-up and the
+     connected status. Each window runs its own waveform engine; only
+     control state and the shock-flash event cross the channel.
   --------------------------------------------------------------- */
-  const SYNC_CHANNEL = (typeof BroadcastChannel !== 'undefined')
-    ? new BroadcastChannel('sim-monitor-sync') : null;
-  let lastDisplayHello = 0;
-
   function buildSyncState(){
     return {
       rhythm: currentId, rate: currentRate,
@@ -1779,13 +1775,6 @@
       temp: { enabled: tempEnabled, value: tempValue }
     };
   }
-
-  function broadcastState(){
-    if (SYNC_CHANNEL && !IS_DISPLAY){
-      SYNC_CHANNEL.postMessage({ type:'state', state: buildSyncState() });
-    }
-  }
-  function scheduleBroadcast(){ setTimeout(broadcastState, 0); }
 
   function applyRemoteState(s){
     if (!s) return;
@@ -1820,45 +1809,18 @@
     if (co2Enabled && !wasCo2) co2Buffer.fill(null);
   }
 
-  if (SYNC_CHANNEL){
-    SYNC_CHANNEL.onmessage = function(e){
-      const m = e.data;
-      if (!m) return;
-      if (IS_DISPLAY){
-        if (m.type === 'state') applyRemoteState(m.state);
-        else if (m.type === 'flash') flashScreen();
-      } else if (m.type === 'hello'){
-        lastDisplayHello = Date.now();
-        broadcastState();
-      }
-    };
-    if (IS_DISPLAY){
-      SYNC_CHANNEL.postMessage({ type:'hello' });
-      setInterval(function(){ SYNC_CHANNEL.postMessage({ type:'hello' }); }, 2000);
-    }
-  }
-
-  if (!IS_DISPLAY){
+  const simSync = SimSync({
+    channel: 'sim-monitor-sync',
+    windowName: 'monitorStudentDisplay',
+    getState: buildSyncState,
+    applyState: applyRemoteState,
+    onMessage: function(m){ if (IS_DISPLAY && m.type === 'flash') flashScreen(); },
+    openButton: openDisplayBtn,
+    statusEl: displayStatusEl,
     // Any control change in the instructor window (including stage
     // advances, which dispatch synthetic change events) is broadcast.
-    ['change','input','click'].forEach(function(type){
-      document.addEventListener(type, scheduleBroadcast, true);
-    });
-
-    openDisplayBtn.addEventListener('click', function(){
-      const u = new URL(location.href);
-      u.search = '?role=display';
-      u.hash = '';
-      window.open(u.href, 'monitorStudentDisplay');
-    });
-
-    setInterval(function(){
-      const connected = (Date.now() - lastDisplayHello) < 5000;
-      displayStatusEl.textContent = connected
-        ? 'Student display connected.'
-        : 'No student display connected.';
-    }, 1000);
-  }
+    watch: document
+  });
 
   updateModeSelLabel();
   updateClock();

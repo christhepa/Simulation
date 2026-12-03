@@ -653,6 +653,7 @@
 </div>
 </div><!-- /appMain -->
 
+<script src="sim-sync.js?v=20261203a"></script>
 <script>
 (function(){
   'use strict';
@@ -1556,12 +1557,12 @@
   function ventAction(a, p){
     if (IS_DISPLAY){
       if (!FLAGS.studentControl && GUARDED[a]) return lockToast();
-      if (SYNC) SYNC.postMessage({type:'request', action:a, payload:p});
+      if (SYNC.available) SYNC.send({type:'request', action:a, payload:p});
       else doAction(a,p);
       return;
     }
     doAction(a,p);
-    if (SYNC) SYNC.postMessage({type:'event', action:a, payload:p});
+    SYNC.send({type:'event', action:a, payload:p});
     broadcastState();
   }
 
@@ -1900,14 +1901,7 @@
     tbtn.addEventListener('click', ()=>setCollapsed(!collapsed));
     setCollapsed(true);
 
-    // student display
-    $('openDisplayBtn').addEventListener('click', ()=>{
-      const u = new URL(location.href); u.search='?role=display'; u.hash='';
-      window.open(u.href, 'ventStudentDisplay');
-    });
-    setInterval(()=>{
-      $('displayStatus').textContent = (Date.now()-lastDisplayHello) < 5000 ? 'Student display connected.' : 'No student display connected.';
-    }, 1000);
+    // student display button and status are wired by SimSync (see TWO-SCREEN SYNC)
 
     syncFieldsFromPT();
     wireStages();
@@ -2001,13 +1995,11 @@
      TWO-SCREEN SYNC (BroadcastChannel)
      Instructor window is authoritative. It broadcasts settings, patient
      model, alarm limits and display flags after every change, and slow
-     physiology once per second. The student display runs its own
-     waveform engine from that state. Student actions (if allowed) are
+     physiology once per second; sim-sync.js handles the channel,
+     hello/catch-up and the connected status. The student display runs its
+     own waveform engine from that state. Student actions (if allowed) are
      sent back as requests; the instructor applies them and re-broadcasts.
   =============================================================== */
-  const SYNC = (typeof BroadcastChannel!=='undefined') ? new BroadcastChannel('sim-vent-sync') : null;
-  let lastDisplayHello = 0;
-
   function buildState(){
     return {
       S:Object.assign({}, S), AL:Object.assign({}, AL), PT:Object.assign({}, PT),
@@ -2015,9 +2007,6 @@
       physio:{paco2:E.paco2, PA:E.PA, pao2:E.pao2, sat:E.sat, etco2:E.etco2, VA:E.VA, pH:E.pH, shuntEff:E.shuntEff}
     };
   }
-  function broadcastState(){ if (SYNC && !IS_DISPLAY) SYNC.postMessage({type:'state', state:buildState()}); }
-  function scheduleBroadcast(){ setTimeout(broadcastState, 0); }
-
   function applyRemoteState(st){
     const modeChanged = st.S.mode !== S.mode;
     const flagsBefore = FLAGS.studentControl;
@@ -2030,28 +2019,26 @@
     updateHeader(); refreshSoftkeys();
   }
 
-  if (SYNC){
-    SYNC.onmessage = e=>{
-      const m = e.data; if (!m) return;
+  const SYNC = SimSync({
+    channel: 'sim-vent-sync',
+    windowName: 'ventStudentDisplay',
+    getState: buildState,
+    applyState: applyRemoteState,
+    onMessage: m=>{
       if (IS_DISPLAY){
-        if (m.type==='state') applyRemoteState(m.state);
-        else if (m.type==='event') doAction(m.action, m.payload);
+        if (m.type==='event') doAction(m.action, m.payload);
         else if (m.type==='denied') lockToast();
-      } else {
-        if (m.type==='hello'){ lastDisplayHello = Date.now(); broadcastState(); }
-        else if (m.type==='request'){
-          if (!FLAGS.studentControl && GUARDED[m.action]){ SYNC.postMessage({type:'denied'}); return; }
-          ventAction(m.action, m.payload);
-        }
+      } else if (m.type==='request'){
+        if (!FLAGS.studentControl && GUARDED[m.action]){ SYNC.send({type:'denied'}); return; }
+        ventAction(m.action, m.payload);
       }
-    };
-    if (IS_DISPLAY){
-      SYNC.postMessage({type:'hello'});
-      setInterval(()=>SYNC.postMessage({type:'hello'}), 2000);
-    } else {
-      setInterval(broadcastState, 1000);
-    }
-  }
+    },
+    openButton: IS_DISPLAY ? null : $('openDisplayBtn'),
+    statusEl: IS_DISPLAY ? null : $('displayStatus'),
+    watch: IS_DISPLAY ? null : $('controlsPanel'),
+    heartbeatMs: 1000   // slow physiology (SpO2, PaCO2, pH) drifts between control changes
+  });
+  function broadcastState(){ SYNC.broadcast(); }
 
   /* ===============================================================
      INIT
@@ -2059,7 +2046,6 @@
   resetEngine();
   if (!IS_DISPLAY){
     wireInstructor();
-    ['change','input','click'].forEach(t=>$('controlsPanel').addEventListener(t, scheduleBroadcast, true));
   }
   renderTiles();
   refreshSoftkeys();
