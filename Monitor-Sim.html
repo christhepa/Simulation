@@ -1451,6 +1451,9 @@
   function dispatchInput(el){ el.dispatchEvent(new Event('input')); }
 
   function applyStage(stage){
+    // Unsync while the stage's own arterial values are applied; the box is
+    // restored at the end (to the stage's saved setting, or as it was).
+    const wasSynced = syncBPChk.checked;
     if (syncBPChk.checked){ syncBPChk.checked = false; dispatchChange(syncBPChk); }
 
     rhythmSelect.value = stage.rhythm;
@@ -1514,6 +1517,17 @@
         dispatchInput(tempValueInput);
       }
     }
+
+    const sync = (stage.art && typeof stage.art.sync==='boolean') ? stage.art.sync : wasSynced;
+    if (sync !== syncBPChk.checked){ syncBPChk.checked = sync; dispatchChange(syncBPChk); }
+
+    // Changing the rhythm above always stops the pacer; restart it if the
+    // stage was saved with pacing on (older stages have no pacer field).
+    if (stage.pacer && stage.pacer.on){
+      pacerRateInput.value = stage.pacer.rate;
+      dispatchInput(pacerRateInput);
+      if (!pacing) pacerBtn.click();
+    }
   }
 
   function stageSummary(stage){
@@ -1525,6 +1539,7 @@
     if (stage.art && stage.art.enabled) parts.push('ART '+stage.art.sbp+'/'+stage.art.dbp);
     if (stage.co2 && stage.co2.enabled) parts.push('EtCO2 '+stage.co2.value);
     if (stage.temp && stage.temp.enabled) parts.push(stage.temp.value+'°F');
+    if (stage.pacer && stage.pacer.on) parts.push('PACING '+stage.pacer.rate);
     return parts.join(' • ');
   }
 
@@ -1534,9 +1549,10 @@
       rate: (RHYTHMS[currentId].rateLabel ? currentRate : null),
       nibp: { enabled: nibpEnabled, sbp: nibpSBP, dbp: nibpDBP },
       spo2: { enabled: spo2Enabled, value: spo2Value, poor: poorSignal },
-      art: { enabled: arterialEnabled, sbp: artSBP, dbp: artDBP },
+      art: { enabled: arterialEnabled, sbp: artSBP, dbp: artDBP, sync: syncBPChk.checked },
       co2: { enabled: co2Enabled, value: co2Value, rr: co2RR },
-      temp: { enabled: tempEnabled, value: tempValue }
+      temp: { enabled: tempEnabled, value: tempValue },
+      pacer: { on: pacing, rate: pacerRate }
     };
   }
 
