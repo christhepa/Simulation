@@ -650,6 +650,10 @@ function clampRate(id, rate){
 function normSpec(spec){
   spec = spec || {};
   const id = RH[spec.pattern] ? spec.pattern : 'normal';
+  // A misspelled pattern would otherwise quietly draw a normal EKG that contradicts the case's report.
+  if (spec.pattern && !RH[spec.pattern]) console.warn('EKG: unknown tracing pattern "'+spec.pattern+'" — drawing a normal tracing instead. Valid patterns: '+Object.keys(RH).join(', '));
+  if (RH[id] && spec.rate!=null && isFinite(Number(spec.rate)) && (Number(spec.rate)<RH[id].rate[0] || Number(spec.rate)>RH[id].rate[1]))
+    console.warn('EKG: rate '+spec.rate+' is outside the '+id+' range ('+RH[id].rate[0]+'–'+RH[id].rate[1]+'); the tracing uses the nearest allowed rate.');
   return { pattern:id, rate:clampRate(id, spec.rate), seed:(spec.seed>>>0)||1, pr:spec.pr||null, ratio:spec.ratio||null };
 }
 function build(spec){
@@ -762,7 +766,7 @@ window.EKGEngine = {
   }
   function escapeHtml(s){
     if (s===undefined || s===null) return '';
-    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
   }
   function nl2br(s){ return escapeHtml(s).replace(/\n/g,'<br>'); }
 
@@ -790,95 +794,106 @@ window.EKGEngine = {
      its component id. Values are fixed per patient (not randomized) so
      a given case is reproducible for every student who opens it.
   --------------------------------------------------------------- */
+  /* Reference ranges follow the NCCPA Adult Laboratory Values sheet
+     ("Normal values for healthy adults"). Where NCCPA gives separate male and
+     female values the component carries rangeM / rangeF (and defM / defF for a
+     normal default that sits inside each range); `range` / `def` are then only
+     a fallback for a patient whose sex is not M or F. Components flagged
+     nonNccpa:true are not on the NCCPA sheet and keep the simulator's own
+     range until a source is chosen for them. */
   const BMP_COMPONENTS = [
-    {id:'na',   label:'Sodium',      unit:'mmol/L',   range:[136,145], def:140, dec:0},
-    {id:'k',    label:'Potassium',   unit:'mmol/L',   range:[3.5,5.0], def:4.2, dec:1, critLow:2.5, critHigh:6.5},
-    {id:'cl',   label:'Chloride',    unit:'mmol/L',   range:[98,107],  def:102, dec:0},
-    {id:'co2',  label:'CO2 (Bicarb)',unit:'mmol/L',   range:[22,29],   def:25, dec:0},
-    {id:'bun',  label:'BUN',         unit:'mg/dL',    range:[7,20],    def:14, dec:0},
+    {id:'na',   label:'Sodium',      unit:'mEq/L',    range:[136,145], def:140, dec:0},
+    {id:'k',    label:'Potassium',   unit:'mEq/L',    range:[3.5,5.0], def:4.2, dec:1, critLow:2.5, critHigh:6.5},
+    {id:'cl',   label:'Chloride',    unit:'mEq/L',    range:[95,105],  def:102, dec:0},
+    {id:'co2',  label:'CO2 (Bicarb)',unit:'mEq/L',    range:[22,28],   def:25, dec:0},
+    {id:'bun',  label:'BUN',         unit:'mg/dL',    range:[7,18],    def:13, dec:0},
     {id:'cr',   label:'Creatinine',  unit:'mg/dL',    range:[0.6,1.2], def:0.9, dec:1},
-    {id:'glu',  label:'Glucose',     unit:'mg/dL',    range:[70,99],   def:95, dec:0}
+    {id:'glu',  label:'Glucose',     unit:'mg/dL',    range:[70,99],   def:95, dec:0, rangeLabel:'70\u201399 (fasting)'}
   ];
   const LIVER_COMPONENTS = [
-    {id:'ast',      label:'AST',        unit:'U/L',   range:[10,40],  def:22, dec:0},
-    {id:'alt',      label:'ALT',        unit:'U/L',   range:[7,56],   def:25, dec:0},
-    {id:'alkphos',  label:'Alk Phos',   unit:'U/L',   range:[44,147], def:80, dec:0},
-    {id:'tbili',    label:'Total Bili', unit:'mg/dL', range:[0.1,1.2],def:0.6, dec:1},
-    {id:'albumin',  label:'Albumin',    unit:'g/dL',  range:[3.5,5.0],def:4.2, dec:1},
-    {id:'tprotein', label:'Total Protein', unit:'g/dL', range:[6.0,8.3], def:7.0, dec:1}
+    {id:'ast',      label:'AST',        unit:'U/L',   range:[8,20],   def:15, dec:0},
+    {id:'alt',      label:'ALT',        unit:'U/L',   range:[8,20],   def:14, dec:0},
+    {id:'alkphos',  label:'Alk Phos',   unit:'U/L',   range:[20,70],  def:45, dec:0},
+    {id:'tbili',    label:'Total Bili', unit:'mg/dL', range:[0.1,1.0],def:0.6, dec:1},
+    {id:'albumin',  label:'Albumin',    unit:'g/dL',  range:[3.5,5.5],def:4.2, dec:1},
+    {id:'tprotein', label:'Total Protein', unit:'g/dL', range:[6.0,7.8], def:7.0, dec:1}
   ];
+
+  /* Calcium is shared by the CMP and the stand-alone Calcium panel so the
+     two always agree (BMP_COMPONENTS stays at 7 analytes). */
+  const CALCIUM_COMPONENT = {id:'ca', label:'Calcium', unit:'mg/dL', range:[8.4,10.2], def:9.3, dec:1};
 
   const LAB_PANELS = {
     cbc: { label:'CBC with Differential', category:'Hematology', kind:'numeric', components:[
       {id:'wbc',   label:'WBC',       unit:'x10^3/uL', range:[4.5,11.0], def:7.2,  dec:1, critHigh:30},
-      {id:'rbc',   label:'RBC',       unit:'x10^6/uL', range:[4.2,5.9],  def:4.8,  dec:1},
-      {id:'hgb',   label:'Hemoglobin',unit:'g/dL',     range:[12.0,16.0],def:13.5, dec:1, critLow:6.5},
-      {id:'hct',   label:'Hematocrit',unit:'%',        range:[36,46],    def:40,   dec:0},
+      {id:'rbc',   label:'RBC',       unit:'x10^6/uL', range:[3.5,5.9],  rangeM:[4.3,5.9],   rangeF:[3.5,5.5],   def:4.8,  defM:5.1,  defF:4.5,  dec:1},
+      {id:'hgb',   label:'Hemoglobin',unit:'g/dL',     range:[12.0,17.5],rangeM:[13.5,17.5], rangeF:[12.0,16.0], def:13.5, defM:15.0, defF:13.5, dec:1, critLow:6.5},
+      {id:'hct',   label:'Hematocrit',unit:'%',        range:[36,53],    rangeM:[41,53],     rangeF:[36,46],     def:40,   defM:46,   defF:40,   dec:0},
       {id:'mcv',   label:'MCV',       unit:'fL',       range:[80,100],   def:90,   dec:0},
-      {id:'mch',   label:'MCH',       unit:'pg',       range:[27,33],    def:30,   dec:1},
+      {id:'mch',   label:'MCH',       unit:'pg',       range:[25.4,34.6],def:30,   dec:1},
       {id:'mchc',  label:'MCHC',      unit:'g/dL',     range:[32,36],    def:34,   dec:1},
       {id:'rdw',   label:'RDW',       unit:'%',        range:[11.5,14.5],def:13.0, dec:1},
       {id:'plt',   label:'Platelets', unit:'x10^3/uL', range:[150,400],  def:250,  dec:0, critLow:20},
-      {id:'segs',  label:'Segs (Neutrophils)', unit:'%', range:[40,70], def:55, dec:0},
-      {id:'bands', label:'Bands',     unit:'%',        range:[0,5],      def:2,    dec:0},
-      {id:'eos',   label:'Eosinophils',unit:'%',       range:[1,4],      def:2,    dec:0},
-      {id:'baso',  label:'Basophils', unit:'%',        range:[0,1],      def:0.5,  dec:1},
-      {id:'lymphs',label:'Lymphocytes',unit:'%',       range:[20,40],    def:30,   dec:0},
-      {id:'monos', label:'Monocytes', unit:'%',        range:[2,8],      def:5,    dec:1}
+      {id:'segs',  label:'Segs (Neutrophils)', unit:'%', range:[54,62], def:59, dec:0},
+      {id:'bands', label:'Bands',     unit:'%',        range:[3,5],      def:4,    dec:0},
+      {id:'eos',   label:'Eosinophils',unit:'%',       range:[1,3],      def:2,    dec:0},
+      {id:'baso',  label:'Basophils', unit:'%',        range:[0,0.75],   def:0.5,  dec:1},
+      {id:'lymphs',label:'Lymphocytes',unit:'%',       range:[25,33],    def:29,   dec:0},
+      {id:'monos', label:'Monocytes', unit:'%',        range:[3,7],      def:5,    dec:1}
     ]},
     bmp: { label:'Basic Metabolic Panel (BMP)', category:'Chemistry', kind:'numeric', components: BMP_COMPONENTS },
-    cmp: { label:'Comprehensive Metabolic Panel (CMP)', category:'Chemistry', kind:'numeric', components: BMP_COMPONENTS.concat(LIVER_COMPONENTS) },
+    cmp: { label:'Comprehensive Metabolic Panel (CMP)', category:'Chemistry', kind:'numeric', components: BMP_COMPONENTS.concat([CALCIUM_COMPONENT], LIVER_COMPONENTS) },
     magphos: { label:'Magnesium & Phosphorus', category:'Chemistry', kind:'numeric', components:[
-      {id:'mg',   label:'Magnesium',  unit:'mg/dL', range:[1.6,2.4], def:2.0, dec:1},
-      {id:'phos', label:'Phosphorus', unit:'mg/dL', range:[2.5,4.5], def:3.4, dec:1}
+      {id:'mg',   label:'Magnesium',  unit:'mEq/L', range:[1.5,2.0], def:1.8, dec:1},
+      {id:'phos', label:'Phosphorus', unit:'mg/dL', range:[3.0,4.5], def:3.4, dec:1}
     ]},
     troponin: { label:'Troponin', category:'Cardiac', kind:'numeric', components:[
       {id:'troponin', label:'Troponin I', unit:'ng/mL', range:[0,0.04], def:0.01, dec:2, critHigh:0.5}
     ]},
     bnp: { label:'BNP', category:'Cardiac', kind:'numeric', components:[
-      {id:'bnp', label:'BNP', unit:'pg/mL', range:[0,100], def:35, dec:0}
+      {id:'bnp', label:'BNP', unit:'pg/mL', range:[0,50], def:35, dec:0, rangeLabel:'<50'}
     ]},
     lactate: { label:'Lactate', category:'Chemistry', kind:'numeric', components:[
-      {id:'lactate', label:'Lactate', unit:'mmol/L', range:[0.5,2.2], def:1.1, dec:1, critHigh:4}
+      {id:'lactate', label:'Lactate', unit:'mEq/L', range:[0.5,2.0], def:1.1, dec:1, critHigh:4}
     ]},
     lipase: { label:'Lipase', category:'Chemistry', kind:'numeric', components:[
-      {id:'lipase', label:'Lipase', unit:'U/L', range:[10,140], def:45, dec:0}
+      {id:'lipase', label:'Lipase', unit:'U/L', range:[0,160], def:45, dec:0}
     ]},
     coags: { label:'Coagulation Panel (PT/INR/PTT)', category:'Hematology', kind:'numeric', components:[
-      {id:'pt',  label:'PT',  unit:'sec', range:[11,13.5], def:12.2, dec:1},
-      {id:'inr', label:'INR', unit:'',    range:[0.8,1.1], def:1.0, dec:1},
-      {id:'ptt', label:'PTT', unit:'sec', range:[25,35],   def:29, dec:0}
+      {id:'pt',  label:'PT',  unit:'sec', range:[11,15],   def:12.2, dec:1},
+      {id:'inr', label:'INR', unit:'',    range:[0.8,1.1], def:1.0, dec:1, nonNccpa:true},
+      {id:'ptt', label:'PTT', unit:'sec', range:[25,40],   def:29, dec:0}
     ]},
     tsh: { label:'TSH', category:'Endocrine', kind:'numeric', components:[
-      {id:'tsh', label:'TSH', unit:'mIU/L', range:[0.4,4.0], def:2.1, dec:1}
+      {id:'tsh', label:'TSH', unit:'\u00b5U/mL', range:[0.5,5.0], def:2.1, dec:1}
     ]},
     ft4: { label:'Free T4', category:'Endocrine', kind:'numeric', components:[
       {id:'ft4', label:'Free T4', unit:'ng/dL', range:[0.9,2.1], def:1.3, dec:1}
     ]},
     hba1c: { label:'Hemoglobin A1c', category:'Endocrine', kind:'numeric', components:[
-      {id:'hba1c', label:'HbA1c', unit:'%', range:[4.0,5.6], def:5.3, dec:1}
+      {id:'hba1c', label:'HbA1c', unit:'%', range:[0,5.7], def:5.3, dec:1, rangeLabel:'Up to 5.7'}
     ]},
     ddimer: { label:'D-dimer', category:'Hematology', kind:'numeric', components:[
-      {id:'ddimer', label:'D-dimer', unit:'ug/mL FEU', range:[0,0.50], def:0.25, dec:2}
+      {id:'ddimer', label:'D-dimer', unit:'ug/mL FEU', range:[0,0.50], def:0.25, dec:2, nonNccpa:true}
     ]},
     abg: { label:'Arterial Blood Gas (ABG)', category:'Chemistry', kind:'numeric', components:[
       {id:'ph',   label:'pH',    unit:'',     range:[7.35,7.45], def:7.40, dec:2},
-      {id:'pco2', label:'pCO2', unit:'mmHg', range:[35,45],     def:40, dec:0},
-      {id:'po2',  label:'pO2',  unit:'mmHg', range:[80,100],    def:92, dec:0},
-      {id:'hco3', label:'HCO3', unit:'mmol/L', range:[22,26],   def:24, dec:0}
+      {id:'pco2', label:'pCO2', unit:'mmHg', range:[33,45],     def:40, dec:0},
+      {id:'po2',  label:'pO2',  unit:'mmHg', range:[75,105],    def:92, dec:0},
+      {id:'hco3', label:'HCO3', unit:'mEq/L', range:[22,26],   def:24, dec:0}
     ]},
     lipid: { label:'Lipid Panel', category:'Chemistry', kind:'numeric', components:[
-      {id:'ldl', label:'LDL',        unit:'mg/dL', range:[0,99],  def:95, dec:0},
-      {id:'hdl', label:'HDL',        unit:'mg/dL', range:[40,60], def:50, dec:0},
-      {id:'tg',  label:'Triglycerides', unit:'mg/dL', range:[0,149], def:120, dec:0},
-      {id:'totalchol', label:'Total Cholesterol', unit:'mg/dL', range:[0,199], def:180, dec:0}
+      {id:'ldl', label:'LDL',        unit:'mg/dL', range:[0,129], def:95, dec:0, rangeLabel:'Desirable <130'},
+      {id:'hdl', label:'HDL',        unit:'mg/dL', range:[35,999],def:50, dec:0, rangeLabel:'Desirable >60; low <35'},
+      {id:'tg',  label:'Triglycerides', unit:'mg/dL', range:[0,149], def:120, dec:0, rangeLabel:'Desirable <150'},
+      {id:'totalchol', label:'Total Cholesterol', unit:'mg/dL', range:[0,199], def:180, dec:0, rangeLabel:'Desirable <200'}
     ]},
     ua: { label:'Urinalysis (UA)', category:'Urine', kind:'numeric', components:[
       {id:'uacolor',   label:'Color',    unit:'', range:[0,1], def:0, dec:0,
         labels:{0:'Yellow',1:'Pale yellow',2:'Amber',3:'Red',4:'Brown'}, rangeLabel:'Yellow'},
       {id:'uaclarity', label:'Clarity',  unit:'', range:[0,0], def:0, dec:0,
         labels:{0:'Clear',1:'Slightly cloudy',2:'Cloudy',3:'Turbid'}, rangeLabel:'Clear'},
-      {id:'uasg',      label:'Specific Gravity', unit:'', range:[1.005,1.030], def:1.018, dec:3, rangeLabel:'1.005–1.030'},
+      {id:'uasg',      label:'Specific Gravity', unit:'', range:[1.002,1.028], def:1.018, dec:3, rangeLabel:'1.002–1.028'},
       {id:'uaph',      label:'pH',       unit:'', range:[4.5,8.0], def:6.0, dec:1, rangeLabel:'4.5–8.0'},
       {id:'uaprotein', label:'Protein',  unit:'', range:[0,0], def:0, dec:0,
         labels:{0:'Negative',1:'Trace',2:'1+',3:'2+',4:'3+',5:'4+'}, rangeLabel:'Negative'},
@@ -900,10 +915,10 @@ window.EKGEngine = {
         labels:{0:'None',1:'Few',2:'Moderate',3:'Many'}, rangeLabel:'None–few'}
     ]},
     urinelytes: { label:'Urine Studies (Sodium, Creatinine, Osmolality, FENa)', category:'Urine', kind:'numeric', components:[
-      {id:'urna',  label:'Urine Sodium',      unit:'mEq/L',   range:[20,110], def:60,  dec:0},
+      {id:'urna',  label:'Urine Sodium',      unit:'mEq/L',   range:[20,110], def:60,  dec:0, nonNccpa:true},
       {id:'urcr',  label:'Urine Creatinine',  unit:'mg/dL',   range:[20,300], def:100, dec:0},
-      {id:'urosm', label:'Urine Osmolality',  unit:'mOsm/kg', range:[500,850],def:600, dec:0},
-      {id:'fena',  label:'FENa',              unit:'%',       range:[1,2],    def:1.5, dec:2}
+      {id:'urosm', label:'Urine Osmolality',  unit:'mOsm/kg', range:[500,850],def:600, dec:0, nonNccpa:true},
+      {id:'fena',  label:'FENa',              unit:'%',       range:[1,2],    def:1.5, dec:2, nonNccpa:true}
     ]},
     uacr: { label:'Urine Albumin-to-Creatinine Ratio (UACR)', category:'Urine', kind:'numeric', components:[
       {id:'ualb',    label:'Urine Albumin',     unit:'mg/L', range:[0,30], def:10,  dec:0},
@@ -918,13 +933,13 @@ window.EKGEngine = {
       defaultText:'Blood type O positive. Antibody screen: negative.' },
     ogtt: { label:'Oral Glucose Tolerance Test (OGTT)', category:'Endocrine', kind:'numeric', components:[
       {id:'glu',    label:'Fasting Glucose',   unit:'mg/dL', range:[70,99],  def:95,  dec:0},
-      {id:'glu2hr', label:'2-Hour Glucose (post 75g load)', unit:'mg/dL', range:[0,139], def:110, dec:0}
+      {id:'glu2hr', label:'2-Hour Glucose (post 75g load)', unit:'mg/dL', range:[0,139], def:110, dec:0, nonNccpa:true}
     ]},
     reproHormones: { label:'Reproductive Hormone Panel (Testosterone, DHEA-S, Prolactin)', category:'Endocrine', kind:'numeric', components:[
-      {id:'freeT',    label:'Free Testosterone',  unit:'pg/mL', range:[0.1,4.2], def:1.5, dec:1},
-      {id:'totalT',   label:'Total Testosterone', unit:'ng/dL', range:[8,60],    def:35,  dec:0},
-      {id:'dheas',    label:'DHEA-S',             unit:'µg/dL', range:[45,270], def:150, dec:0},
-      {id:'prolactin',label:'Prolactin',          unit:'ng/mL', range:[4,23],    def:10,  dec:1}
+      {id:'freeT',    label:'Free Testosterone',  unit:'pg/mL', range:[0.1,210], rangeM:[50,210], rangeF:[0.1,4.2], def:1.5, defM:120, defF:1.5, dec:1, nonNccpa:true},
+      {id:'totalT',   label:'Total Testosterone', unit:'ng/dL', range:[8,1000],  rangeM:[300,1000], rangeF:[8,60], def:35, defM:550, defF:35, dec:0, nonNccpa:true},
+      {id:'dheas',    label:'DHEA-S',             unit:'µg/dL', range:[45,560], rangeM:[80,560], rangeF:[45,270], def:150, defM:300, defF:150, dec:0, nonNccpa:true},
+      {id:'prolactin',label:'Prolactin',          unit:'ng/mL', range:[0,20],    def:10,  dec:1, rangeLabel:'<20'}
     ]},
     hcgQual: { label:'Urine/Serum Pregnancy Test (Qualitative hCG)', category:'Endocrine', kind:'numeric', components:[
       {id:'hcgqual', label:'hCG, Qualitative', unit:'', range:[0,0], def:0, dec:0,
@@ -934,8 +949,8 @@ window.EKGEngine = {
       {id:'hcgquant', label:'Beta-hCG, Quantitative', unit:'mIU/mL', range:[0,5], def:0, dec:0, rangeLabel:'<5 (non-pregnant)'}
     ]},
     inflamMarkers: { label:'Inflammatory Markers (ESR/CRP)', category:'Chemistry', kind:'numeric', components:[
-      {id:'esr', label:'ESR', unit:'mm/hr', range:[0,20], def:10, dec:0},
-      {id:'crp', label:'CRP', unit:'mg/L',  range:[0,10], def:3,  dec:0}
+      {id:'esr', label:'ESR', unit:'mm/hr', range:[0,20], rangeM:[0,15], rangeF:[0,20], def:10, defM:8, defF:10, dec:0},
+      {id:'crp', label:'CRP', unit:'mg/L',  range:[0,5],  def:3,  dec:0, rangeLabel:'<5'}
     ]},
     arthritisSerology: { label:'Autoimmune/Infectious Arthritis Serologies (RF, ANA, Lyme Ab)', category:'Serology', kind:'numeric', components:[
       {id:'rf',     label:'Rheumatoid Factor', unit:'', range:[0,0], def:0, dec:0, labels:{0:'Negative',1:'Positive'}, rangeLabel:'Negative'},
@@ -947,17 +962,126 @@ window.EKGEngine = {
     hivAgAb: { label:'HIV Ag/Ab Combo (4th Generation)', category:'Serology', kind:'text',
       defaultText:'Non-reactive.' },
     rpr: { label:'RPR (Syphilis Screen)', category:'Serology', kind:'text',
-      defaultText:'Non-reactive.' }
+      defaultText:'Non-reactive.' },
+    /* ---- Remaining NCCPA Adult Laboratory Values (added 2026-12-02) ----
+       Normal defaults sit inside the NCCPA range for each sex. Where NCCPA
+       lists only one sex (LH) or gives phase-specific ranges (FSH, LH), the
+       flag range is the first listed range and the printed text lists them all. */
+    calcium: { label:'Calcium', category:'Chemistry', kind:'numeric', components:[ CALCIUM_COMPONENT ]},
+    ammonia: { label:'Ammonia', category:'Chemistry', kind:'numeric', components:[
+      {id:'ammonia', label:'Ammonia', unit:'µg/dL', range:[10,80], def:35, dec:0}
+    ]},
+    amylase: { label:'Amylase', category:'Chemistry', kind:'numeric', components:[
+      {id:'amylase', label:'Amylase', unit:'U/L', range:[25,125], def:70, dec:0}
+    ]},
+    bilirubin: { label:'Bilirubin (Total & Direct)', category:'Chemistry', kind:'numeric', components:[
+      {id:'tbili', label:'Total Bili',  unit:'mg/dL', range:[0.1,1.0], def:0.6, dec:1},
+      {id:'dbili', label:'Direct Bili', unit:'mg/dL', range:[0.0,0.3], def:0.1, dec:1}
+    ]},
+    ggt: { label:'Gamma-Glutamyl Transferase (GGT)', category:'Chemistry', kind:'numeric', components:[
+      {id:'ggt', label:'GGT', unit:'U/L', range:[0,30], def:18, dec:0, rangeLabel:'<30'}
+    ]},
+    ck: { label:'Creatine Kinase (CK)', category:'Chemistry', kind:'numeric', components:[
+      {id:'ck', label:'Creatine Kinase', unit:'U/L', range:[10,90], rangeM:[25,90], rangeF:[10,70], def:50, defM:60, defF:40, dec:0}
+    ]},
+    ldh: { label:'Lactate Dehydrogenase (LDH)', category:'Chemistry', kind:'numeric', components:[
+      {id:'ldh', label:'LDH', unit:'U/L', range:[45,90], def:68, dec:0}
+    ]},
+    uricacid: { label:'Uric Acid', category:'Chemistry', kind:'numeric', components:[
+      {id:'uricacid', label:'Uric Acid', unit:'mg/dL', range:[3.0,8.2], def:5.2, dec:1}
+    ]},
+    pth: { label:'Parathyroid Hormone (PTH)', category:'Endocrine', kind:'numeric', components:[
+      {id:'pth', label:'PTH', unit:'pg/mL', range:[11,54], def:30, dec:0}
+    ]},
+    procalcitonin: { label:'Procalcitonin (PCT)', category:'Chemistry', kind:'numeric', components:[
+      {id:'pct', label:'Procalcitonin', unit:'µg/L', range:[0,0.05], def:0.03, dec:2, rangeLabel:'<0.05'}
+    ]},
+    hscrp: { label:'C-Reactive Protein, High-Sensitivity (hs-CRP)', category:'Chemistry', kind:'numeric', components:[
+      {id:'hscrp', label:'hs-CRP', unit:'mg/L', range:[0,3.0], def:0.8, dec:1, rangeLabel:'Low <1.0; Average 1.0–3.0; High >3.0'}
+    ]},
+    proteinpanel: { label:'Protein Panel (Total Protein, Albumin, Globulin)', category:'Chemistry', kind:'numeric', components:[
+      {id:'tprotein', label:'Total Protein', unit:'g/dL', range:[6.0,7.8], def:7.0, dec:1},
+      {id:'albumin',  label:'Albumin',       unit:'g/dL', range:[3.5,5.5], def:4.2, dec:1},
+      {id:'globulin', label:'Globulin',      unit:'g/dL', range:[2.3,3.5], def:2.8, dec:1}
+    ]},
+    ironstudies: { label:'Iron Studies (Iron, TIBC, Ferritin)', category:'Hematology', kind:'numeric', components:[
+      {id:'iron',     label:'Iron',     unit:'µg/dL', range:[50,170],  def:100, dec:0},
+      {id:'tibc',     label:'TIBC',     unit:'µg/dL', range:[250,370], def:310, dec:0},
+      {id:'ferritin', label:'Ferritin', unit:'ng/mL', range:[12,200], rangeM:[15,200], rangeF:[12,150], def:80, defM:100, defF:50, dec:0}
+    ]},
+    ferritin: { label:'Ferritin', category:'Hematology', kind:'numeric', components:[
+      {id:'ferritin', label:'Ferritin', unit:'ng/mL', range:[12,200], rangeM:[15,200], rangeF:[12,150], def:80, defM:100, defF:50, dec:0}
+    ]},
+    vitb12: { label:'Vitamin B12', category:'Hematology', kind:'numeric', components:[
+      {id:'b12', label:'Vitamin B12', unit:'pg/mL', range:[200,600], def:400, dec:0}
+    ]},
+    folate: { label:'Folate', category:'Hematology', kind:'numeric', components:[
+      {id:'folate', label:'Folate', unit:'ng/mL', range:[3,20], def:10, dec:1}
+    ]},
+    fibrinogen: { label:'Fibrinogen', category:'Hematology', kind:'numeric', components:[
+      {id:'fibrinogen', label:'Fibrinogen', unit:'mg/dL', range:[200,400], def:300, dec:0}
+    ]},
+    retic: { label:'Reticulocyte Count', category:'Hematology', kind:'numeric', components:[
+      {id:'retic', label:'Reticulocytes', unit:'% of RBC', range:[0.5,1.5], def:1.0, dec:1}
+    ]},
+    thrombinTime: { label:'Thrombin Time', category:'Hematology', kind:'numeric', components:[
+      {id:'tt', label:'Thrombin Time', unit:'sec', range:[7,12], def:9.5, dec:1}
+    ]},
+    glupp: { label:'Glucose, 2-Hour Postprandial', category:'Endocrine', kind:'numeric', components:[
+      {id:'glupp', label:'Glucose, 2-h Postprandial', unit:'mg/dL', range:[0,120], def:105, dec:0, rangeLabel:'<120'}
+    ]},
+    sweatcl: { label:'Sweat Chloride', category:'Chemistry', kind:'numeric', components:[
+      {id:'sweatcl', label:'Sweat Chloride', unit:'mmol/L', range:[0,35], def:20, dec:0}
+    ]},
+    troponinT: { label:'Troponin T (Conventional)', category:'Cardiac', kind:'numeric', components:[
+      {id:'tnt', label:'Troponin T', unit:'ng/mL', range:[0,0.01], def:0.005, dec:3}
+    ]},
+    hsTnI: { label:'High-Sensitivity Troponin I', category:'Cardiac', kind:'numeric', components:[
+      {id:'hstni', label:'hs-Troponin I', unit:'ng/L', range:[0,20], rangeM:[0,20], rangeF:[0,15], def:4, defM:5, defF:3, dec:0}
+    ]},
+    hsTnT: { label:'High-Sensitivity Troponin T', category:'Cardiac', kind:'numeric', components:[
+      {id:'hstnt', label:'hs-Troponin T', unit:'ng/L', range:[0,14], def:6, dec:0}
+    ]},
+    fsh: { label:'Follicle-Stimulating Hormone (FSH)', category:'Endocrine', kind:'numeric', components:[
+      {id:'fsh', label:'FSH', unit:'mIU/mL', range:[4,30], rangeM:[4,25], rangeF:[4,30], def:8, defM:8, defF:7, dec:0,
+        rangeLabelF:'Premenopause 4–30; midcycle peak 10–90; postmenopause 40–250'}
+    ]},
+    lh: { label:'Luteinizing Hormone (LH)', category:'Endocrine', kind:'numeric', components:[
+      {id:'lh', label:'LH', unit:'mU/mL', range:[1,18], rangeM:[1.7,8.6], rangeF:[1,18], def:6, defM:5, defF:6, dec:1, nonNccpaM:true,
+        rangeLabelF:'Follicular 1–18; luteal 0.4–20; midcycle 24–105; postmenopausal 15–62'}
+    ]},
+    prolactin: { label:'Prolactin', category:'Endocrine', kind:'numeric', components:[
+      {id:'prolactin', label:'Prolactin', unit:'ng/mL', range:[0,20], def:10, dec:1, rangeLabel:'<20'}
+    ]},
+    t4: { label:'Thyroxine (T4), Total', category:'Endocrine', kind:'numeric', components:[
+      {id:'t4', label:'Total T4', unit:'µg/dL', range:[5,12], def:8, dec:1}
+    ]},
+    t3: { label:'Triiodothyronine (T3), Total', category:'Endocrine', kind:'numeric', components:[
+      {id:'t3', label:'Total T3', unit:'ng/dL', range:[115,190], def:150, dec:0}
+    ]},
+    ft3: { label:'Free Triiodothyronine (Free T3)', category:'Endocrine', kind:'numeric', components:[
+      {id:'ft3', label:'Free T3', unit:'pg/dL', range:[230,420], def:320, dec:0}
+    ]},
+    t3ru: { label:'T3 Resin Uptake', category:'Endocrine', kind:'numeric', components:[
+      {id:'t3ru', label:'T3 Resin Uptake', unit:'%', range:[25,35], def:30, dec:0}
+    ]},
+    urine24: { label:'24-Hour Urine (Creatinine Clearance, Sodium, Protein)', category:'Urine', kind:'numeric', components:[
+      {id:'crcl',    label:'Creatinine Clearance', unit:'mL/min',   range:[88,137], rangeM:[97,137], rangeF:[88,128], def:112, defM:117, defF:108, dec:0},
+      {id:'urna24',  label:'Urine Sodium, 24-h',   unit:'mEq/24 hr', range:[60,260], def:140, dec:0},
+      {id:'uprot24', label:'Urine Protein, 24-h',  unit:'mg/day',   range:[0,90],   rangeM:[0,60], rangeF:[0,90], def:40, defM:30, defF:40, dec:0}
+    ]}
   };
 
   /* CSF panel is only produced via the Lumbar Puncture procedure, not
      directly orderable as a "lab" from the list — kept separate. */
   const CSF_COMPONENTS = [
-    {id:'csfopening', label:'Opening Pressure', unit:'cmH2O', range:[10,20], def:14, dec:0},
+    {id:'csfopening', label:'Opening Pressure', unit:'cmH2O', range:[7,18], def:14, dec:0},
     {id:'csfwbc',     label:'CSF WBC',   unit:'/uL',   range:[0,5],   def:2, dec:0},
-    {id:'csfrbc',     label:'CSF RBC',   unit:'/uL',   range:[0,0],   def:0, dec:0},
-    {id:'csfprotein', label:'Protein',   unit:'mg/dL', range:[15,45], def:30, dec:0},
-    {id:'csfglucose', label:'Glucose',   unit:'mg/dL', range:[40,70], def:55, dec:0}
+    {id:'csfrbc',     label:'CSF RBC',   unit:'/uL',   range:[0,0],   def:0, dec:0, nonNccpa:true},
+    {id:'csfprotein', label:'Protein',   unit:'mg/dL', range:[0,40],  def:30, dec:0, rangeLabel:'<40'},
+    {id:'csfglucose', label:'Glucose',   unit:'mg/dL', range:[40,70], def:55, dec:0},
+    {id:'csfcl',      label:'Chloride',  unit:'mEq/L', range:[118,132], def:125, dec:0},
+    {id:'csfgamma',   label:'Gamma Globulin', unit:'% total protein', range:[3,12], def:7, dec:0}
   ];
   const CSF_DEFAULT_GRAM = 'No organisms seen on Gram stain.';
 
@@ -965,8 +1089,14 @@ window.EKGEngine = {
      not directly orderable as a "lab" from the list — mirrors the CSF /
      Lumbar Puncture pattern above. */
   const SYNOVIAL_COMPONENTS = [
+    {id:'synAppear', label:'Synovial Fluid Appearance', unit:'', range:[0,0], def:0, dec:0,
+      labels:{0:'Clear, light yellow',1:'Yellow, slightly cloudy',2:'Cloudy',3:'Turbid / purulent',4:'Bloody'}, rangeLabel:'Clear, light yellow'},
+    {id:'synViscosity', label:'Synovial Fluid Viscosity', unit:'', range:[1,1], def:1, dec:0,
+      labels:{0:'Low',1:'High'}, rangeLabel:'High'},
     {id:'synWbc', label:'Synovial Fluid WBC',    unit:'/µL', range:[0,200], def:100, dec:0},
-    {id:'synPmn', label:'Synovial Fluid % PMNs', unit:'%',   range:[0,25],  def:10,  dec:0}
+    {id:'synPmn', label:'Synovial Fluid % PMNs', unit:'%',   range:[0,25],  def:10,  dec:0},
+    {id:'synRbc', label:'Synovial Fluid RBC',    unit:'/µL', range:[0,0],   def:0,   dec:0, rangeLabel:'0'},
+    {id:'synGlucose', label:'Synovial Fluid Glucose', unit:'mg/dL', range:[70,110], def:90, dec:0, rangeLabel:'Nearly equal to serum'}
   ];
   const SYNOVIAL_DEFAULT_GRAM = 'No organisms seen on Gram stain.';
 
@@ -986,30 +1116,60 @@ window.EKGEngine = {
      a component show a human reference like 'Negative' instead of the raw
      numeric bounds — both are optional and every existing numeric component
      is unaffected. */
-  function buildLabLine(comp, val){
+  /* Sex-specific reference handling. A component may carry rangeM / rangeF
+     (and defM / defF); the patient's sex ('M' or 'F') selects which one is
+     used for flagging, the printed reference range and the normal default.
+     Anything else falls back to the shared range / def. */
+  function labRangeFor(comp, sex){
+    if (sex==='M' && comp.rangeM) return comp.rangeM;
+    if (sex==='F' && comp.rangeF) return comp.rangeF;
+    return comp.range;
+  }
+  function labDefFor(comp, sex){
+    if (sex==='M' && comp.defM!==undefined) return comp.defM;
+    if (sex==='F' && comp.defF!==undefined) return comp.defF;
+    return comp.def;
+  }
+  function labRefText(comp, sex){
+    if (sex==='M' && comp.rangeLabelM) return comp.rangeLabelM;
+    if (sex==='F' && comp.rangeLabelF) return comp.rangeLabelF;
+    return comp.rangeLabel || labRangeFor(comp, sex).join('\u2013');
+  }
+
+  function buildLabLine(comp, val, sex){
     /* Values may arrive as numbers, numeric strings ("4.2"), or free text a
        case author typed (e.g. "TNTC", ">50"). Numeric strings are converted;
-       free text is shown as written and kept out of trend graphs. Before this
-       check, any text value crashed the whole result (val.toFixed). */
+       free text is shown as written and kept out of trend graphs. Blank or
+       broken values fall back to the normal default. */
     if (typeof val==='string' && val.trim()!=='' && isFinite(Number(val))) val = Number(val);
     if (typeof val!=='number' || !isFinite(val)){
-      if (val===undefined || val===null || val==='' || typeof val==='number') val = comp.def;
+      if (val===undefined || val===null || val==='' || typeof val==='number') val = labDefFor(comp, sex);
       else {
         const txt = String(val).trim();
-        const high = /^(TNTC|too numerous|>)/i.test(txt);
-        return { compId: comp.id, raw: null, value: txt, flag: high ? 'H' : '',
-                 unit: comp.unit, label: comp.label, range: comp.rangeLabel || comp.range.join('\u2013') };
+        return { compId: comp.id, raw: null, value: txt, flag: /^(TNTC|too numerous|>)/i.test(txt) ? 'H' : '',
+                 unit: comp.unit, label: comp.label, range: labRefText(comp, sex) };
       }
     }
+    const rng = labRangeFor(comp, sex);
     let flag = '';
     if (comp.critHigh!==undefined && val>=comp.critHigh) flag='C';
     else if (comp.critLow!==undefined && val<=comp.critLow) flag='C';
-    else if (val>comp.range[1]) flag='H';
-    else if (val<comp.range[0]) flag='L';
+    else if (val>rng[1]) flag='H';
+    else if (val<rng[0]) flag='L';
     const displayValue = (comp.labels && comp.labels[val]!==undefined) ? comp.labels[val] : val.toFixed(comp.dec);
-    const displayRange = comp.rangeLabel || comp.range.join('\u2013');
+    const displayRange = labRefText(comp, sex);
     return { compId: comp.id, raw: val, value: displayValue, flag: flag,
              unit: comp.unit, label: comp.label, range: displayRange };
+  }
+
+  function findLabComponentById(id){
+    const keys = Object.keys(LAB_PANELS);
+    for (let i=0;i<keys.length;i++){
+      const p = LAB_PANELS[keys[i]];
+      if (p.kind!=='numeric') continue;
+      for (let j=0;j<p.components.length;j++) if (p.components[j].id===id) return p.components[j];
+    }
+    return null;
   }
 
   function getLabComponentValue(patient, comp){
@@ -1017,8 +1177,8 @@ window.EKGEngine = {
     const stageVal = (stage && stage.profile) ? stage.profile[comp.id] : undefined;
     const profile = patient.labProfile || {};
     const baseVal = profile[comp.id];
-    const val = (stageVal!==undefined) ? stageVal : ((baseVal!==undefined) ? baseVal : comp.def);
-    return buildLabLine(comp, val);
+    const val = (stageVal!==undefined) ? stageVal : ((baseVal!==undefined) ? baseVal : labDefFor(comp, patient.sex));
+    return buildLabLine(comp, val, patient.sex);
   }
 
   /* ---------------------------------------------------------------
@@ -1045,8 +1205,8 @@ window.EKGEngine = {
       const entered = vals[comp.id];
       const val = (entered!==undefined && entered!==null && entered!=='')
         ? parseFloat(entered)
-        : ((profile[comp.id]!==undefined) ? profile[comp.id] : comp.def);
-      return buildLabLine(comp, isNaN(val) ? comp.def : val);
+        : ((profile[comp.id]!==undefined) ? profile[comp.id] : labDefFor(comp, patient.sex));
+      return buildLabLine(comp, isNaN(val) ? labDefFor(comp, patient.sex) : val, patient.sex);
     });
     return { kind:'numeric', lines: lines, text: null };
   }
@@ -1171,7 +1331,7 @@ window.EKGEngine = {
     const overrideGram = (patient.csfGram!==undefined) ? patient.csfGram : CSF_DEFAULT_GRAM;
     const lines = CSF_COMPONENTS.map(function(comp){
       const profile = patient.labProfile || {};
-      return buildLabLine(comp, profile[comp.id]);
+      return buildLabLine(comp, profile[comp.id], patient.sex);
     });
     return { lines: lines, gram: overrideGram };
   }
@@ -1180,7 +1340,7 @@ window.EKGEngine = {
     const overrideGram = (patient.synovialGram!==undefined) ? patient.synovialGram : SYNOVIAL_DEFAULT_GRAM;
     const lines = SYNOVIAL_COMPONENTS.map(function(comp){
       const profile = patient.labProfile || {};
-      return buildLabLine(comp, profile[comp.id]);
+      return buildLabLine(comp, profile[comp.id], patient.sex);
     });
     return { lines: lines, gram: overrideGram };
   }
@@ -1890,24 +2050,11 @@ window.EKGEngine = {
   --------------------------------------------------------------- */
   function daysAgo(n){ return Date.now() - n*86400000; }
   /* ---------------------------------------------------------------
-     PATIENT DATA LOADING
-     The built-in roster used to be a giant literal assigned directly
-     to PATIENTS here. It now lives in patientData.json so non-JS
-     users (and version control) can read/edit it on its own. Because
-     JSON can't hold a function call, each patient's admitAt —
-     originally daysAgo(N) — is stored as {"__daysAgoOffset__": N}
-     and resolved back into a real timestamp by resolvePatientDates()
-     below, exactly reproducing the original "N days before whenever
-     the page happens to load" behavior (never a frozen calendar date).
-
-     PATIENTS_FALLBACK is the exact original array literal, byte-for-byte,
-     kept here so the simulator still works if this file is opened
-     directly as file:// with no local server — browsers block fetch()
-     of local JSON files under file://, so patientData.json would
-     otherwise silently fail to load. If you edit the patient roster,
-     keep patientData.json and PATIENTS_FALLBACK in sync; only
-     patientData.json needs the {"__daysAgoOffset__": N} form —
-     PATIENTS_FALLBACK uses real daysAgo(N) calls since it's plain JS. */
+     PATIENT DATA
+     The built-in roster lives only in PATIENTS_FALLBACK below (plain JS,
+     so admitAt can use daysAgo(N) and stay relative to today). There is
+     no separate patient JSON file.
+  --------------------------------------------------------------- */
   let PATIENTS = [];
 
   const PATIENTS_FALLBACK = [
@@ -2214,7 +2361,7 @@ window.EKGEngine = {
     chiefComplaint:'Fever, severe headache, and neck stiffness x1 day, now confused',
     allergies:['NKDA'], problemList:[], homeMeds:[],
     vitals:{temp:103.2,hr:122,bp:'104/64',rr:20,spo2:97,pain:9},
-    labProfile:{wbc:17.5, csfwbc:1850, csfprotein:210, csfglucose:28, csfopening:32, glu:95},
+    labProfile:{wbc:17.5, csfwbc:1850, csfprotein:210, csfglucose:28, csfopening:32, csfcl:112, glu:95},
     csfGram:'Gram-positive diplococci identified on Gram stain, morphology consistent with Streptococcus pneumoniae.',
     labTextProfile:{ bloodcx:'Preliminary at 10h: Gram-positive cocci in pairs (diplococci) in 2 of 2 bottle sets, pending final speciation.' },
     imagingFindings:{ ctHead:{findings:'No mass effect, midline shift, or hydrocephalus. No acute hemorrhage.', impression:'No contraindication to lumbar puncture; no acute intracranial abnormality.'} },
@@ -2554,7 +2701,10 @@ window.EKGEngine = {
       ana: 0,
       lymeab: 0,
       synWbc: 18000,
-      synPmn: 75
+      synPmn: 75,
+      synAppear: 3,
+      synViscosity: 0,
+      synGlucose: 40
     },
     labTextProfile: {
       bloodcx: "No growth at 24 hours. Final results in 5 days if no growth.",
@@ -2636,6 +2786,8 @@ window.EKGEngine = {
       hpi: "29-year-old G1P1 female, 3 weeks postpartum from an uncomplicated vaginal delivery, presents with 2 days of progressive left breast pain, redness, and warmth in the upper-outer quadrant. Exclusively breastfeeding; several missed/delayed feeds this week led to engorgement that did not fully resolve with nursing. A small areolar fissure developed about a week ago from latch difficulty. Over the last 24 hours she has developed subjective fever, chills, and malaise, with throbbing pain that worsens with nursing on the affected side but improves after the breast is emptied. She has continued to breastfeed on that side and is anxious about infant safety. Denies cough, dysuria, or abdominal pain.",
       pmh: "Unremarkable. No diabetes, autoimmune disease, or prior breast disease.",
       psh: "None.",
+      meds: "Prenatal multivitamin 1 tablet PO daily; ibuprofen 400 mg PO PRN pain; docusate sodium 100 mg PO BID.",
+      allergies: "NKDA.",
       fhx: "Mother — breast cancer at age 62 (postmenopausal), in remission. Father — hypertension.",
       shx: "Married, stay-at-home parent (first child). Denies tobacco, alcohol, or recreational drug use. Vaccinations up to date. Reports early nipple soreness/cracking in the first two postpartum weeks while establishing latch.",
       ros: "Positive: subjective fever, chills, malaise, fatigue; left breast redness/warmth/tenderness; tender left axillary lump. Negative: cough, dyspnea, chest pain, dysuria, abdominal pain, depressed mood/SI.",
@@ -2935,6 +3087,8 @@ window.EKGEngine = {
       bun: 22,
       cr: 1.3,
       glu: 98,
+      ca: 9.1,
+      uricacid: 7.5,
       uacolor: 3,
       uaclarity: 1,
       uasg: 1.027,
@@ -3037,34 +3191,7 @@ window.EKGEngine = {
   }
 ];
 
-  /* Walks a freshly-loaded (fetched) patient array and turns every
-     {"__daysAgoOffset__": N} marker back into a real timestamp via
-     the same daysAgo() used everywhere else. No-op on data that
-     already has a plain numeric admitAt (e.g. PATIENTS_FALLBACK). */
-  function resolvePatientDates(patients){
-    patients.forEach(function(p){
-      if (p.admitAt && typeof p.admitAt === 'object' && p.admitAt.__daysAgoOffset__ !== undefined){
-        p.admitAt = daysAgo(p.admitAt.__daysAgoOffset__);
-      }
-    });
-    return patients;
-  }
 
-  /* Fetches patientData.json; falls back to the embedded copy above
-     if fetch fails (no server / file:// / network hiccup) or the
-     response isn't OK. Either way, resolves to a ready-to-use array. */
-  function loadPatientData(){
-    return fetch('patientData.json')
-      .then(function(res){
-        if (!res.ok) throw new Error('patientData.json responded with ' + res.status);
-        return res.json();
-      })
-      .then(function(data){ return resolvePatientDates(data); })
-      .catch(function(err){
-        console.warn('Falling back to embedded patient data (patientData.json could not be loaded — this is expected when opening this file directly as file:// without a local server):', err.message);
-        return PATIENTS_FALLBACK;
-      });
-  }
 
 
   /* Quick lookup — includes both the built-in roster and any
@@ -3805,6 +3932,11 @@ window.EKGEngine = {
     }).join('');
   }
 
+  function npCurrentSex(){
+    const el = document.getElementById('npSex');
+    return el ? el.value : '';
+  }
+
   function renderLabValueFieldsHtml(panelId, values){
     const panel = LAB_PANELS[panelId];
     if (!panel) return '';
@@ -3817,7 +3949,7 @@ window.EKGEngine = {
       const v = (values && values[c.id]!==undefined) ? values[c.id] : '';
       return '<div class="hist-val"><label>'+escapeHtml(c.label)+
         '<span class="hist-val-unit">'+escapeHtml(c.unit||'')+'</span></label>'+
-        '<input type="text" data-comp="'+c.id+'" value="'+escapeHtml(String(v))+'" placeholder="'+c.def+'"></div>';
+        '<input type="text" data-comp="'+c.id+'" value="'+escapeHtml(String(v))+'" placeholder="'+labDefFor(c, npCurrentSex())+'"></div>';
     }).join('')+'</div>';
   }
 
@@ -3906,13 +4038,13 @@ window.EKGEngine = {
   /* Every unique numeric analyte across all panels, grouped by category, so a
      facilitator can set this admission's values without opening the Facilitator
      Panel separately. */
-  function renderBaselineValueFieldsHtml(){
+  function renderBaselineValueFieldsHtml(sex){
     return getUniqueLabComponentsGrouped().map(function(g){
       return '<details class="order-group"><summary>'+escapeHtml(g.category)+'</summary>'+
         '<div class="hist-vals">'+g.items.map(function(c){
           return '<div class="hist-val"><label>'+escapeHtml(c.label)+
-            '<span class="hist-val-unit">'+escapeHtml(c.unit||'')+', ref '+c.range.join('\u2013')+'</span></label>'+
-            '<input type="text" data-basecomp="'+c.id+'" placeholder="'+c.def+'"></div>';
+            '<span class="hist-val-unit" data-refcomp="'+c.id+'">'+escapeHtml(c.unit||'')+', ref '+labRefText(c, sex)+'</span></label>'+
+            '<input type="text" data-basecomp="'+c.id+'" placeholder="'+labDefFor(c, sex)+'"></div>';
         }).join('')+'</div></details>';
     }).join('');
   }
@@ -4056,7 +4188,20 @@ window.EKGEngine = {
         '<button class="btn-primary" id="npSaveBtn" type="button">Save Patient</button>'+
       '</div>';
 
-    document.getElementById('npBaselineVals').innerHTML = renderBaselineValueFieldsHtml();
+    document.getElementById('npBaselineVals').innerHTML = renderBaselineValueFieldsHtml(npCurrentSex());
+    /* Reference ranges and normal defaults depend on sex, so re-label them (without
+       touching anything already typed) whenever the Sex selector changes. */
+    document.getElementById('npSex').addEventListener('change', function(){
+      const sex = npCurrentSex();
+      Array.prototype.forEach.call(document.querySelectorAll('#npBaselineVals [data-refcomp]'), function(sp){
+        const c = findLabComponentById(sp.getAttribute('data-refcomp'));
+        if (c) sp.textContent = (c.unit||'')+', ref '+labRefText(c, sex);
+      });
+      Array.prototype.forEach.call(document.querySelectorAll('#npBaselineVals [data-basecomp], #npLabRows [data-comp]'), function(inp){
+        const c = findLabComponentById(inp.getAttribute('data-basecomp') || inp.getAttribute('data-comp'));
+        if (c) inp.placeholder = labDefFor(c, sex);
+      });
+    });
     document.getElementById('npAddLabRow').addEventListener('click', function(){ addLabHistRow(); });
     document.getElementById('npAddImgRow').addEventListener('click', function(){ addImgHistRow(); });
     document.getElementById('npAddProcRow').addEventListener('click', function(){ addProcHistRow(); });
@@ -6479,15 +6624,15 @@ window.EKGEngine = {
       .map(function(id){ return { id:id, label: LAB_PANELS[id].label }; });
   }
 
-  function renderLabOverrideFormHtml(stage){
+  function renderLabOverrideFormHtml(stage, sex){
     const groups = getUniqueLabComponentsGrouped();
     let html = groups.map(function(g){
       return '<details class="order-group" open><summary>'+escapeHtml(g.category)+'</summary>'+
         '<div class="labov-grid">'+
         g.items.map(function(comp){
           const val = (stage.profile && stage.profile[comp.id]!==undefined) ? stage.profile[comp.id] : '';
-          return '<div class="labov-field"><label>'+escapeHtml(comp.label)+' <span class="labov-unit">('+escapeHtml(comp.unit||'unitless')+', ref '+comp.range.join('\u2013')+')</span></label>'+
-            '<input type="text" data-comp="'+comp.id+'" value="'+escapeHtml(String(val))+'" placeholder="default '+comp.def+'"></div>';
+          return '<div class="labov-field"><label>'+escapeHtml(comp.label)+' <span class="labov-unit">('+escapeHtml(comp.unit||'unitless')+', ref '+labRefText(comp, sex)+')</span></label>'+
+            '<input type="text" data-comp="'+comp.id+'" value="'+escapeHtml(String(val))+'" placeholder="default '+labDefFor(comp, sex)+'"></div>';
         }).join('')+
         '</div></details>';
     }).join('');
@@ -6707,7 +6852,7 @@ window.EKGEngine = {
       '</div>'+
       '<div class="card"><h3>Intended Values \u2014 '+escapeHtml(editingStage.label)+'</h3>'+
         '<p style="font-size:12px;color:var(--ink-dim);margin-top:0;">Leave a field blank to fall back to this patient\u2019s baseline/default value. Values here apply the next time a student orders that test while this stage is active \u2014 orders already placed and resulted are untouched.</p>'+
-        '<div class="order-groups">'+renderLabOverrideFormHtml(editingStage)+'</div>'+
+        '<div class="order-groups">'+renderLabOverrideFormHtml(editingStage, p.sex)+'</div>'+
         '<div class="order-submit-row"><button class="btn-primary" id="saveStageValuesBtn" type="button">Save Lab Values for This Stage</button></div>'+
       '</div>'+
       renderImagingStageCardHtml(p, editingStage);
@@ -6822,12 +6967,8 @@ window.EKGEngine = {
     if (openList) openList.classList.remove('open');
   });
 
-  /* Original bootstrap was three synchronous calls (initState(),
-     renderPatientList(), setInterval(tickOrders,...)) run the instant
-     PATIENTS was available, since it used to be a literal assigned at
-     parse time. Loading it is now async, so the same three calls are
-     wrapped in startApp() and only run once PATIENTS is actually
-     populated — identical behavior, just deferred until data is ready. */
+  /* Bootstrap: runs once at the end of this file, when every function and
+     the built-in patient roster above are defined. */
   function startApp(){
     wirePacsViewer();
     initState();
@@ -6835,9 +6976,7 @@ window.EKGEngine = {
     setInterval(tickOrders, 1000);
   }
 
-  loadPatientData().then(function(patients){
-    PATIENTS = patients;
-    startApp();
-  });
+  PATIENTS = PATIENTS_FALLBACK;
+  startApp();
 
 })();

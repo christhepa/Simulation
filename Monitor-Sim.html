@@ -647,6 +647,7 @@
 
 </div><!-- /appMain -->
 
+<script src="ekg-waveforms.js?v=20261203a"></script>
 <script>
 (function(){
   'use strict';
@@ -659,163 +660,9 @@
   const IS_DISPLAY = new URLSearchParams(location.search).get('role') === 'display';
   if (IS_DISPLAY) document.body.classList.add('display-role');
 
-  /* ---------------------------------------------------------------
-     Math helpers — synthetic PQRST waveform built from Gaussian bumps
-  --------------------------------------------------------------- */
-  function gauss(x, amp, width){ return amp * Math.exp(-(x*x)/(2*width*width)); }
-
-  function cyclicDelta(pos, center, cycleLen){
-    let d = pos - center;
-    d = d - cycleLen * Math.round(d/cycleLen);
-    return d;
-  }
-
-  function narrowQRS(dt){ return gauss(dt+16,-0.10,7) + gauss(dt,1.15,11) + gauss(dt-16,-0.22,9); }
-  function wideQRS(dt){ return gauss(dt+14,-0.12,18) + gauss(dt,0.95,32) + gauss(dt-22,0.35,26); }
-  function tNarrow(dt){ return gauss(dt-170,0.28,55); }
-  function tWide(dt){ return gauss(dt-230,-0.18,65); }
-  function pWaveShape(dt){ return gauss(dt,0.13,38); }
-  function spikeShape(dt){ return gauss(dt,0.65,4); }
-
-  function qrsAndT(dt, wide){
-    return wide ? (wideQRS(dt)+tWide(dt)) : (narrowQRS(dt)+tNarrow(dt));
-  }
-
-  function sumEvents(posInCycle, events, cycleLen){
-    let v = 0;
-    for (let i=0;i<events.length;i++){
-      const e = events[i];
-      const d = cyclicDelta(posInCycle, e.c, cycleLen);
-      if (e.t==='p') v += pWaveShape(d);
-      else if (e.t==='qrs') v += qrsAndT(d, !!e.w);
-      else if (e.t==='spike') v += spikeShape(d);
-    }
-    return v;
-  }
-
-  function cycleSample(t, cycleLen, events){
-    const pos = ((t % cycleLen) + cycleLen) % cycleLen;
-    return sumEvents(pos, events, cycleLen);
-  }
-
-  /* ---------------------------------------------------------------
-     Special-case samplers: atrial flutter, complete heart block,
-     atrial fibrillation, ventricular fibrillation, asystole
-  --------------------------------------------------------------- */
-  function aflutterSample(t, ventRate){
-    const atrialPeriod=200;
-    const qrsPeriod=60000/ventRate;
-    const posA = ((t%atrialPeriod)+atrialPeriod)%atrialPeriod;
-    const phase = posA/atrialPeriod;
-    const flutter = 0.16*(1-4*Math.abs(((phase+0.25)%1)-0.5));
-    const qrsPos = ((t%qrsPeriod)+qrsPeriod)%qrsPeriod;
-    const dCenter = cyclicDelta(qrsPos,0,qrsPeriod);
-    return flutter + qrsAndT(dCenter,false);
-  }
-
-  function chbSample(t, escapeRate){
-    const pPeriod=650;
-    const qrsPeriod=60000/escapeRate;
-    const pPos=((t%pPeriod)+pPeriod)%pPeriod;
-    const pD=cyclicDelta(pPos,0,pPeriod);
-    const qPos=((t%qrsPeriod)+qrsPeriod)%qrsPeriod;
-    const qD=cyclicDelta(qPos,300,qrsPeriod);
-    return pWaveShape(pD) + qrsAndT(qD,true);
-  }
-
-  const afibState = { beats:[0] };
-  function afibEnsure(t, meanRate){
-    const arr = afibState.beats;
-    const meanRR = 60000/meanRate;
-    let last = arr[arr.length-1];
-    while (last < t + 3000){
-      const rr = meanRR + (Math.random()-0.5)*meanRR*0.9;
-      const clamped = Math.max(meanRR*0.55, Math.min(meanRR*1.7, rr));
-      last = last + clamped;
-      arr.push(last);
-    }
-    while (arr.length>6 && arr[1] < t-3000) arr.shift();
-  }
-  function afibSample(t, meanRate){
-    afibEnsure(t, meanRate);
-    const arr = afibState.beats;
-    let nearest = arr[0], best=Infinity;
-    for (let i=0;i<arr.length;i++){
-      const d=Math.abs(arr[i]-t);
-      if (d<best){ best=d; nearest=arr[i]; }
-    }
-    const dt = t-nearest;
-    let v = qrsAndT(dt,false);
-    v += 0.05*Math.sin(t*0.045) + 0.035*Math.sin(t*0.071+1.1) + 0.03*Math.sin(t*0.098+2.3);
-    return v;
-  }
-
-  function wenckebachSample(t, atrialRate){
-    const ap = 60000/atrialRate;
-    return cycleSample(t, ap*4, [
-      {t:'p',c:0},        {t:'qrs',c:160},
-      {t:'p',c:ap},        {t:'qrs',c:ap+220},
-      {t:'p',c:ap*2},      {t:'qrs',c:ap*2+300},
-      {t:'p',c:ap*3}
-    ]);
-  }
-
-  function mobitz2Sample(t, atrialRate){
-    const ap = 60000/atrialRate;
-    return cycleSample(t, ap*4, [
-      {t:'p',c:0},        {t:'qrs',c:180,w:true},
-      {t:'p',c:ap},        {t:'qrs',c:ap+180,w:true},
-      {t:'p',c:ap*2},      {t:'qrs',c:ap*2+180,w:true},
-      {t:'p',c:ap*3}
-    ]);
-  }
-
-  /* ---------------------------------------------------------------
-     Ectopic beats: PAC / PJC / PVC riding on an underlying sinus
-     rhythm. Built as a periodic hyper-cycle (six sinus beats, one
-     ectopic beat) so it uses the same deterministic cycleSample
-     approach as the Wenckebach/Mobitz II samplers above.
-  --------------------------------------------------------------- */
-  function ectopicBeatSample(t, rate, hasP, wide, compensatory){
-    const RR = 60000/rate;
-    const pf = 0.62; // how early the ectopic beat lands, as a fraction of RR
-    const preBeats = 5; // normal sinus beats before the ectopic beat
-    const ectopicCenter = preBeats*RR + pf*RR;
-    // PVCs classically show a full compensatory pause; PACs/PJCs typically
-    // reset the sinus node, giving a shorter, non-compensatory pause.
-    const postInterval = compensatory ? (2*RR - pf*RR) : RR;
-    const nextCenter = ectopicCenter + postInterval;
-    const cycleLen = nextCenter + RR;
-    const events = [];
-    for (let i=0;i<=preBeats;i++){
-      events.push({t:'p', c:i*RR - 160});
-      events.push({t:'qrs', c:i*RR});
-    }
-    if (hasP) events.push({t:'p', c:ectopicCenter - 90});
-    events.push({t:'qrs', c:ectopicCenter, w:wide});
-    events.push({t:'p', c:nextCenter - 160});
-    events.push({t:'qrs', c:nextCenter});
-    return cycleSample(t, cycleLen, events);
-  }
-  function pacSample(t, rate){ return ectopicBeatSample(t, rate, true, false, false); }
-  function pjcSample(t, rate){ return ectopicBeatSample(t, rate, false, false, false); }
-  function pvcSample(t, rate){ return ectopicBeatSample(t, rate, false, true, true); }
-
-  const vfibState = { env:0.3, phases:[0.7,1.3,2.1,3.3,4.7] };
-  function vfibSample(t){
-    const s = vfibState;
-    s.env += (Math.random()-0.5)*0.02;
-    if (s.env<0.15) s.env=0.15;
-    if (s.env>0.55) s.env=0.55;
-    const freqs=[0.031,0.047,0.065,0.083,0.11];
-    let v=0;
-    for (let i=0;i<freqs.length;i++){ v += Math.sin(t*freqs[i]+s.phases[i]); }
-    return v*s.env*0.22;
-  }
-
-  function asystoleSample(){
-    return (Math.random()-0.5)*0.02;
-  }
+  /* Waveform engine: shared with Telemetry-Sim in ekg-waveforms.js */
+  const W = window.EKGWave;
+  const rhythmState = {};   // AFib / VFib scratch state for this monitor
 
   /* ---------------------------------------------------------------
      Arterial / pleth pulse shapes (fn of ms since last detected R-wave)
@@ -851,82 +698,50 @@
   }
 
   /* ---------------------------------------------------------------
-     Rhythm library
+     Rhythm library — clinical set and waveforms come from ekg-waveforms.js;
+     the defibrillator/pacer fields below are Monitor-only.
+       pace: 'capture'  — pacer captures (paced wide QRS, pulse present)
+             'none'     — pacer spikes appear but never capture (VF)
+             'noeffect' — pacing does not change the rhythm or pulse (PEA)
   --------------------------------------------------------------- */
-  const RHYTHMS = {
-    nsr: { label:'Normal Sinus Rhythm', group:'Sinus Rhythms', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:false,
-      treatment:'Normal — no treatment indicated.',
-      rateLabel:'Heart Rate', defaultRate:78, minRate:60, maxRate:100,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-160},{t:'qrs',c:0}]) },
-    sinusbrady: { label:'Sinus Bradycardia', group:'Sinus Rhythms', pulse:true, shockable:false, paceable:true, alarm:false, cardiovertible:false,
-      treatment:'Treat only if symptomatic: atropine → transcutaneous pacing → catecholamine infusion (ACLS bradycardia algorithm).',
-      rateLabel:'Heart Rate', defaultRate:45, minRate:20, maxRate:59,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-160},{t:'qrs',c:0}]) },
-    sinustach: { label:'Sinus Tachycardia', group:'Sinus Rhythms', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:false,
-      treatment:'Identify and treat the underlying cause (pain, fever, hypovolemia, anxiety, etc.) rather than the rate itself.',
-      rateLabel:'Heart Rate', defaultRate:132, minRate:101, maxRate:180,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-140},{t:'qrs',c:0}]) },
-    afib: { label:'Atrial Fibrillation', group:'Atrial Arrhythmias', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:true,
-      treatment:'Rate or rhythm control plus stroke-risk assessment/anticoagulation; synchronized cardioversion if hemodynamically unstable.',
-      rateLabel:'Ventricular Response Rate', defaultRate:110, minRate:50, maxRate:170,
-      sample:(t,rate)=>afibSample(t,rate) },
-    aflutter: { label:'Atrial Flutter', group:'Atrial Arrhythmias', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:true,
-      treatment:'Similar approach to AFib — rate/rhythm control and anticoagulation; synchronized cardioversion if unstable.',
-      rateLabel:'Ventricular Response Rate', defaultRate:150, minRate:50, maxRate:180,
-      sample:(t,rate)=>aflutterSample(t,rate) },
-    svt: { label:'Supraventricular Tachycardia (SVT)', group:'Atrial Arrhythmias', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:true,
-      treatment:'Vagal maneuvers → adenosine; synchronized cardioversion if hemodynamically unstable (ACLS tachycardia algorithm).',
-      rateLabel:'Heart Rate', defaultRate:182, minRate:150, maxRate:250,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'qrs',c:0}]) },
-    pac: { label:'Sinus Rhythm with PACs', group:'Atrial Arrhythmias', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:false,
-      treatment:'Usually benign; note frequency/pattern and evaluate for triggers (caffeine, stimulants, electrolyte disturbance, hyperthyroidism) if frequent or symptomatic.',
-      rateLabel:'Underlying Sinus Rate', defaultRate:74, minRate:50, maxRate:110,
-      sample:(t,rate)=>pacSample(t,rate) },
-    avb1: { label:'First-Degree AV Block', group:'AV Conduction Blocks', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:false,
-      treatment:'Benign in most cases — monitor and review AV-nodal blocking medications.',
-      rateLabel:'Heart Rate', defaultRate:76, minRate:50, maxRate:100,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-280},{t:'qrs',c:0}]) },
-    wenckebach: { label:'2° AV Block, Type I (Wenckebach)', group:'AV Conduction Blocks', pulse:true, shockable:false, paceable:true, alarm:false, cardiovertible:false,
-      treatment:'Usually benign; treat only if symptomatic (atropine, pacing).',
-      rateLabel:'Atrial Rate', defaultRate:86, minRate:60, maxRate:130,
-      sample:(t,rate)=>wenckebachSample(t,rate) },
-    mobitz2: { label:'2° AV Block, Type II (Mobitz II)', group:'AV Conduction Blocks', pulse:true, shockable:false, paceable:true, alarm:false, cardiovertible:false,
-      treatment:'Higher risk of progressing to complete block — transcutaneous pacing and prepare for transvenous pacing.',
-      rateLabel:'Atrial Rate', defaultRate:75, minRate:60, maxRate:130,
-      sample:(t,rate)=>mobitz2Sample(t,rate) },
-    chb: { label:'Third-Degree (Complete) AV Block', group:'AV Conduction Blocks', pulse:true, shockable:false, paceable:true, alarm:false, cardiovertible:false,
-      treatment:'Transcutaneous pacing (atropine often ineffective); prepare for transvenous pacing.',
-      rateLabel:'Escape Rate', defaultRate:35, minRate:15, maxRate:50,
-      sample:(t,rate)=>chbSample(t,rate) },
-    pjc: { label:'Sinus Rhythm with PJCs', group:'Junctional Rhythms', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:false,
-      treatment:'Usually benign; note the absent or retrograde P wave and narrow, junctional-origin QRS. Evaluate underlying cause if frequent or symptomatic.',
-      rateLabel:'Underlying Sinus Rate', defaultRate:74, minRate:50, maxRate:110,
-      sample:(t,rate)=>pjcSample(t,rate) },
-    vt: { label:'Ventricular Tachycardia (with pulse)', group:'Ventricular Arrhythmias', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:true,
-      treatment:'If stable: antiarrhythmic therapy. If unstable: synchronized cardioversion (ACLS tachycardia algorithm).',
-      rateLabel:'Heart Rate', defaultRate:168, minRate:100, maxRate:250,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'qrs',c:0,w:true}]) },
-    pvc: { label:'Sinus Rhythm with PVCs', group:'Ventricular Arrhythmias', pulse:true, shockable:false, paceable:false, alarm:false, cardiovertible:false,
-      treatment:'Usually benign if infrequent with a structurally normal heart; note frequency and pattern (bigeminy, couplets, multifocal) and evaluate/treat underlying cause if frequent or symptomatic.',
-      rateLabel:'Underlying Sinus Rate', defaultRate:72, minRate:50, maxRate:110,
-      sample:(t,rate)=>pvcSample(t,rate) },
-    vtpulseless: { label:'Ventricular Tachycardia (pulseless)', group:'Ventricular Arrhythmias', pulse:false, shockable:true, paceable:false, alarm:true, cardiovertible:false,
-      treatment:'Pulseless arrest — CPR + immediate defibrillation per the ACLS cardiac arrest algorithm.',
-      rateLabel:'Heart Rate', defaultRate:195, minRate:100, maxRate:250,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'qrs',c:0,w:true}]) },
-    vfib: { label:'Ventricular Fibrillation', group:'Ventricular Arrhythmias', pulse:false, shockable:true, paceable:false, alarm:true, cardiovertible:false,
-      treatment:'Pulseless arrest — CPR + immediate defibrillation per the ACLS cardiac arrest algorithm.',
-      rateLabel:null, defaultRate:null, minRate:null, maxRate:null,
-      sample:(t)=>vfibSample(t) },
-    asystole: { label:'Asystole', group:'Pulseless / Lethal Rhythms', pulse:false, shockable:false, paceable:false, alarm:true, cardiovertible:false,
-      treatment:'Pulseless arrest — CPR + epinephrine; confirm in a second lead; not a shockable rhythm.',
-      rateLabel:null, defaultRate:null, minRate:null, maxRate:null,
-      sample:()=>asystoleSample() },
-    pea: { label:'Pulseless Electrical Activity (PEA)', group:'Pulseless / Lethal Rhythms', pulse:false, shockable:false, paceable:false, alarm:true, cardiovertible:false,
-      treatment:"Pulseless arrest despite organized electrical activity — CPR + epinephrine; search for and treat reversible causes (H's & T's).",
-      rateLabel:'Heart Rate', defaultRate:42, minRate:20, maxRate:100,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-160},{t:'qrs',c:0}]) }
-  };
+  const RHYTHMS = W.buildRhythms({
+    nsr: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Normal — no treatment indicated.' },
+    sinusbrady: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Treat only if symptomatic: atropine → transcutaneous pacing → catecholamine infusion (ACLS bradycardia algorithm).' },
+    sinustach: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Identify and treat the underlying cause (pain, fever, hypovolemia, anxiety, etc.) rather than the rate itself.' },
+    afib: { shockable:false, cardiovertible:true, pace:'capture',
+      treatment:'Rate or rhythm control plus stroke-risk assessment/anticoagulation; synchronized cardioversion if hemodynamically unstable.' },
+    aflutter: { shockable:false, cardiovertible:true, pace:'capture',
+      treatment:'Similar approach to AFib — rate/rhythm control and anticoagulation; synchronized cardioversion if unstable.' },
+    svt: { shockable:false, cardiovertible:true, pace:'capture',
+      treatment:'Vagal maneuvers → adenosine; synchronized cardioversion if hemodynamically unstable (ACLS tachycardia algorithm).' },
+    pac: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Usually benign; note frequency/pattern and evaluate for triggers (caffeine, stimulants, electrolyte disturbance, hyperthyroidism) if frequent or symptomatic.' },
+    avb1: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Benign in most cases — monitor and review AV-nodal blocking medications.' },
+    wenckebach: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Usually benign; treat only if symptomatic (atropine, pacing).' },
+    mobitz2: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Higher risk of progressing to complete block — transcutaneous pacing and prepare for transvenous pacing.' },
+    chb: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Transcutaneous pacing (atropine often ineffective); prepare for transvenous pacing.' },
+    pjc: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Usually benign; note the absent or retrograde P wave and narrow, junctional-origin QRS. Evaluate underlying cause if frequent or symptomatic.' },
+    vt: { shockable:false, cardiovertible:true, pace:'capture',
+      treatment:'If stable: antiarrhythmic therapy. If unstable: synchronized cardioversion (ACLS tachycardia algorithm).' },
+    pvc: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Usually benign if infrequent with a structurally normal heart; note frequency and pattern (bigeminy, couplets, multifocal) and evaluate/treat underlying cause if frequent or symptomatic.' },
+    vtpulseless: { shockable:true, cardiovertible:false, pace:'capture',
+      treatment:'Pulseless arrest — CPR + immediate defibrillation per the ACLS cardiac arrest algorithm.' },
+    vfib: { shockable:true, cardiovertible:false, pace:'none',
+      treatment:'Pulseless arrest — CPR + immediate defibrillation per the ACLS cardiac arrest algorithm.' },
+    asystole: { shockable:false, cardiovertible:false, pace:'capture',
+      treatment:'Pulseless arrest — CPR + epinephrine; confirm in a second lead; not a shockable rhythm.' },
+    pea: { shockable:false, cardiovertible:false, pace:'noeffect',
+      treatment:"Pulseless arrest despite organized electrical activity — CPR + epinephrine; search for and treat reversible causes (H's & T's)." }
+  });
 
   /* ---------------------------------------------------------------
      Engine state
@@ -985,23 +800,35 @@
   let rrHistory = [];
   let hrDisplay = null;
 
+  /* Pacing outcome depends on the underlying rhythm (see `pace` above):
+     captured — paced wide QRS with a pulse; 'none' (VF) — spikes over the
+     unchanged rhythm, no pulse; 'noeffect' (PEA) — nothing changes. */
+  function paceMode(){ return pacing ? (RHYTHMS[currentId].pace || 'capture') : 'off'; }
+  function isCaptured(){ return paceMode()==='capture'; }
+
   function currentPulseOk(){
-    return pacing ? true : RHYTHMS[currentId].pulse;
+    return isCaptured() ? true : RHYTHMS[currentId].pulse;
+  }
+
+  // Rhythms with no countable QRS (unless the pacer has captured)
+  function beatsSuppressed(){
+    return !isCaptured() && (currentId==='vfib' || currentId==='asystole');
   }
 
   function currentSample(t){
-    if (pacing){
-      const period = 60000/pacerRate;
-      return cycleSample(t, period, [{t:'spike',c:-35},{t:'qrs',c:0,w:true}]);
-    }
-    return RHYTHMS[currentId].sample(t, currentRate);
+    const mode = paceMode();
+    const period = 60000/pacerRate;
+    if (mode==='capture') return W.cycleSample(t, period, [{t:'spike',c:-35},{t:'qrs',c:0,w:true}]);
+    const v = RHYTHMS[currentId].sample(t, currentRate, rhythmState);
+    if (mode==='none') return v + W.cycleSample(t, period, [{t:'spike',c:0}]);
+    return v;
   }
 
   function stepSample(){
     simTime += SAMPLE_INTERVAL;
     const v = currentSample(simTime);
 
-    const suppressBeat = (!pacing && (currentId==='vfib' || currentId==='asystole'));
+    const suppressBeat = beatsSuppressed();
     if (!suppressBeat){
       if (lastSampleVal < THRESHOLD && v >= THRESHOLD && (simTime-lastRTime) > REFRACTORY){
         if (lastRTime > -9999){
@@ -1072,7 +899,7 @@
   }
 
   function updateHR(){
-    if (!pacing && (currentId==='vfib' || currentId==='asystole')){
+    if (beatsSuppressed()){
       hrDisplay = null;
     } else if (rrHistory.length===0){
       hrDisplay = null;
@@ -1368,8 +1195,8 @@
 
   function refreshLabelAndPanels(){
     const r = RHYTHMS[currentId];
-    const isShockable = pacing ? false : !!r.shockable;
-    const isCardiovertible = pacing ? false : !!r.cardiovertible;
+    const isShockable = isCaptured() ? false : !!r.shockable;
+    const isCardiovertible = isCaptured() ? false : !!r.cardiovertible;
     const shockReady = syncMode ? isCardiovertible : isShockable;
     shockBtn.disabled = !(charged && shockReady);
   }
@@ -1411,8 +1238,11 @@
   rateInput.addEventListener('input', ()=>{
     const r = RHYTHMS[currentId];
     if (!r.rateLabel) return;
-    const v = parseInt(rateInput.value,10);
-    if (!isNaN(v)) currentRate = v;
+    if (rateInput.value.trim()==='') return;   // still typing
+    currentRate = W.clampRate(r, rateInput.value);
+  });
+  rateInput.addEventListener('change', ()=>{
+    if (RHYTHMS[currentId].rateLabel) rateInput.value = currentRate;
   });
 
   soundChk.addEventListener('change', ()=>{
@@ -1422,9 +1252,18 @@
 
   revealBtn.addEventListener('click', ()=>{
     let r;
-    if (pacing){
+    const mode = paceMode();
+    if (mode==='capture'){
       r = { label:'Paced Rhythm (VVI, '+pacerRate+' ppm)', pulse:true,
             treatment:'Ventricular pacing — confirm mechanical capture with a pulse check; continue treating the underlying bradyarrhythmia.' };
+    } else if (mode==='none'){
+      const u = RHYTHMS[currentId];
+      r = { label:u.label+' — pacer firing, NO capture', pulse:u.pulse,
+            treatment:'Pacing does not capture ventricular fibrillation. Stop pacing; CPR + immediate defibrillation per the ACLS cardiac arrest algorithm.' };
+    } else if (mode==='noeffect'){
+      const u = RHYTHMS[currentId];
+      r = { label:u.label+' — pacing has no effect', pulse:u.pulse,
+            treatment:'Pacing is not indicated for PEA. '+u.treatment };
     } else {
       r = RHYTHMS[currentId];
     }
@@ -1528,7 +1367,7 @@
     stopReadyBeep();
     const r = RHYTHMS[currentId];
     if (!charged) return;
-    if (pacing){
+    if (isCaptured()){
       defibStatus.textContent = 'Not applicable while pacing.';
     } else if (syncMode){
       if (r.cardiovertible){
@@ -1555,7 +1394,7 @@
 
   pacerBtn.addEventListener('click', ()=>{
     pacing = !pacing;
-    pacerRate = parseInt(pacerRateInput.value,10)||70;
+    pacerRate = clampPacer(pacerRateInput.value);
     pacerBtn.textContent = pacing ? 'Stop Pacing' : 'Start Pacing';
     pendingSyncShock = false;
     rrHistory = [];
@@ -1563,10 +1402,16 @@
     refreshLabelAndPanels();
   });
 
+  function clampPacer(v){
+    const n = parseInt(v,10);
+    if (isNaN(n)) return 70;
+    return Math.max(+pacerRateInput.min||30, Math.min(+pacerRateInput.max||120, n));
+  }
   pacerRateInput.addEventListener('input', ()=>{
-    pacerRate = parseInt(pacerRateInput.value,10)||70;
+    pacerRate = clampPacer(pacerRateInput.value);
     if (pacing) refreshLabelAndPanels();
   });
+  pacerRateInput.addEventListener('change', ()=>{ pacerRateInput.value = pacerRate; });
 
   pauseBtn.addEventListener('click', ()=>{
     paused = !paused;
@@ -1999,7 +1844,7 @@
       const u = new URL(location.href);
       u.search = '?role=display';
       u.hash = '';
-      window.open(u.href, 'simStudentDisplay');
+      window.open(u.href, 'monitorStudentDisplay');
     });
 
     setInterval(function(){
@@ -2033,47 +1878,7 @@
 
 })();
 </script>
-<script>
-(function(){
-  'use strict';
-  var ACCESS_PASSWORD = "12345";
-  var SESSION_KEY = "monitorSimAuth";
-  var gate = document.getElementById('monitorGate');
-  var main = document.getElementById('appMain');
-  var pwInput = document.getElementById('monitorGatePassword');
-  var errorMsg = document.getElementById('monitorGateError');
-  var submitBtn = document.getElementById('monitorGateSubmit');
-
-  function grantAccess(){
-    try{ sessionStorage.setItem(SESSION_KEY, 'granted'); }catch(e){ /* sessionStorage unavailable — gate still works, just re-prompts each load */ }
-    gate.style.display = 'none';
-    /* display:contents keeps the app's own layout (body flex/grid) exactly as it was before the gate was added */
-    main.style.display = 'contents';
-    try{ window.dispatchEvent(new Event('resize')); }catch(e){}
-  }
-
-  function attempt(){
-    if (pwInput.value === ACCESS_PASSWORD){
-      grantAccess();
-    } else {
-      errorMsg.style.display = 'block';
-      pwInput.value = '';
-      pwInput.focus();
-    }
-  }
-
-  submitBtn.addEventListener('click', attempt);
-  pwInput.addEventListener('keydown', function(e){ if (e.key === 'Enter') attempt(); });
-
-  var alreadyGranted = false;
-  try{ alreadyGranted = sessionStorage.getItem(SESSION_KEY) === 'granted'; }catch(e){}
-
-  if (alreadyGranted){
-    grantAccess();
-  } else {
-    pwInput.focus();
-  }
-})();
-</script>
+<script src="sim-gate.js?v=20261203a"></script>
+<script>SimGate({ prefix:'monitor', key:'monitorSimAuth', display:'contents' });</script>
 </body>
 </html>

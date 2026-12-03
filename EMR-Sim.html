@@ -265,46 +265,8 @@
 </div><!-- /appMain -->
 
 <script src="imaging-library.js?v=20261202b"></script>
-<script src="app.js?v=20261203a"></script>
-<script>
-(function(){
-  'use strict';
-  var ACCESS_PASSWORD = "12345";
-  var SESSION_KEY = "emrSimAuth";
-  var gate = document.getElementById('emrGate');
-  var main = document.getElementById('appMain');
-  var pwInput = document.getElementById('emrGatePassword');
-  var errorMsg = document.getElementById('emrGateError');
-  var submitBtn = document.getElementById('emrGateSubmit');
-
-  function grantAccess(){
-    try{ sessionStorage.setItem(SESSION_KEY, 'granted'); }catch(e){ /* sessionStorage unavailable — gate still works, just re-prompts each load */ }
-    gate.style.display = 'none';
-    main.style.display = 'block';
-  }
-
-  function attempt(){
-    if (pwInput.value === ACCESS_PASSWORD){
-      grantAccess();
-    } else {
-      errorMsg.style.display = 'block';
-      pwInput.value = '';
-      pwInput.focus();
-    }
-  }
-
-  submitBtn.addEventListener('click', attempt);
-  pwInput.addEventListener('keydown', function(e){ if (e.key === 'Enter') attempt(); });
-
-  var alreadyGranted = false;
-  try{ alreadyGranted = sessionStorage.getItem(SESSION_KEY) === 'granted'; }catch(e){}
-
-  if (alreadyGranted){
-    grantAccess();
-  } else {
-    pwInput.focus();
-  }
-})();
-</script>
+<script src="app.js?v=20261203b"></script>
+<script src="sim-gate.js?v=20261203a"></script>
+<script>SimGate({ prefix:'emr', key:'emrSimAuth', display:'block' });</script>
 </body>
 </html>

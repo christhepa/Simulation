@@ -55,6 +55,7 @@
   #clockReadout{color:#c7cbd1;font-size:12.5px;letter-spacing:.03em;}
   #alarmCount{color:var(--c-alarm);font-weight:700;display:none;}
   #displayStatus{font-size:11px;color:var(--text-dim);}
+  .limit-input{width:52px;}
   button.reset-all{
     background:#26292d;color:#e6e8ea;border:1px solid #3a3e42;border-radius:5px;
     padding:6px 12px;font-family:inherit;font-size:11px;cursor:pointer;
@@ -253,6 +254,9 @@
   <div class="topbar-controls">
     <span id="clockReadout">--:--</span>
     <span id="alarmCount"></span>
+    <label class="instructor-only" title="Every bed alarms when its heart rate is outside these limits">HR limits
+      <input type="number" id="hrLowInput" class="limit-input" min="20" max="100" value="50"> –
+      <input type="number" id="hrHighInput" class="limit-input" min="80" max="250" value="120"></label>
     <label class="instructor-only"><input type="checkbox" id="soundToggle" checked> Alarm sound</label>
     <label class="instructor-only"><input type="checkbox" id="revealToggle"> Reveal rhythm labels (instructor)</label>
     <button class="reset-all instructor-only" id="resetAllBtn" type="button">Reset All to NSR</button>
@@ -264,6 +268,7 @@
 
 </div><!-- /appMain -->
 
+<script src="ekg-waveforms.js?v=20261203a"></script>
 <script>
 (function(){
   'use strict';
@@ -277,209 +282,16 @@
   if (IS_DISPLAY) document.body.classList.add('display-role');
 
   /* ---------------------------------------------------------------
-     Math helpers — synthetic PQRST waveform built from Gaussian bumps
-     (same underlying rhythm engine as the bedside monitor/defibrillator
-     simulator this tool is adapted from)
+     Rhythm library — waveforms and clinical set come from the shared
+     ekg-waveforms.js (same engine as the bedside monitor).
+     alarm:true marks rhythms a central station alarms on from the EKG
+     alone. Telemetry cannot tell whether a pulse is present, so VT alarms
+     with or without a pulse, and PEA alarms only through heart-rate limits.
   --------------------------------------------------------------- */
-  function gauss(x, amp, width){ return amp * Math.exp(-(x*x)/(2*width*width)); }
-
-  function cyclicDelta(pos, center, cycleLen){
-    let d = pos - center;
-    d = d - cycleLen * Math.round(d/cycleLen);
-    return d;
-  }
-
-  function narrowQRS(dt){ return gauss(dt+16,-0.10,7) + gauss(dt,1.15,11) + gauss(dt-16,-0.22,9); }
-  function wideQRS(dt){ return gauss(dt+14,-0.12,18) + gauss(dt,0.95,32) + gauss(dt-22,0.35,26); }
-  function tNarrow(dt){ return gauss(dt-170,0.28,55); }
-  function tWide(dt){ return gauss(dt-230,-0.18,65); }
-  function pWaveShape(dt){ return gauss(dt,0.13,38); }
-
-  function qrsAndT(dt, wide){
-    return wide ? (wideQRS(dt)+tWide(dt)) : (narrowQRS(dt)+tNarrow(dt));
-  }
-
-  function sumEvents(posInCycle, events, cycleLen){
-    let v = 0;
-    for (let i=0;i<events.length;i++){
-      const e = events[i];
-      const d = cyclicDelta(posInCycle, e.c, cycleLen);
-      if (e.t==='p') v += pWaveShape(d);
-      else if (e.t==='qrs') v += qrsAndT(d, !!e.w);
-    }
-    return v;
-  }
-
-  function cycleSample(t, cycleLen, events){
-    const pos = ((t % cycleLen) + cycleLen) % cycleLen;
-    return sumEvents(pos, events, cycleLen);
-  }
-
-  function aflutterSample(t, ventRate){
-    const atrialPeriod=200;
-    const qrsPeriod=60000/ventRate;
-    const posA = ((t%atrialPeriod)+atrialPeriod)%atrialPeriod;
-    const phase = posA/atrialPeriod;
-    const flutter = 0.16*(1-4*Math.abs(((phase+0.25)%1)-0.5));
-    const qrsPos = ((t%qrsPeriod)+qrsPeriod)%qrsPeriod;
-    const dCenter = cyclicDelta(qrsPos,0,qrsPeriod);
-    return flutter + qrsAndT(dCenter,false);
-  }
-
-  function chbSample(t, escapeRate){
-    const pPeriod=650;
-    const qrsPeriod=60000/escapeRate;
-    const pPos=((t%pPeriod)+pPeriod)%pPeriod;
-    const pD=cyclicDelta(pPos,0,pPeriod);
-    const qPos=((t%qrsPeriod)+qrsPeriod)%qrsPeriod;
-    const qD=cyclicDelta(qPos,300,qrsPeriod);
-    return pWaveShape(pD) + qrsAndT(qD,true);
-  }
-
-  /* AFib and VFib need persistent scratch state. Each tile passes its own
-     state object so eight independent tracings never share randomness. */
-  function afibSample(state, t, meanRate){
-    if (!state.beats) state.beats = [0];
-    const arr = state.beats;
-    const meanRR = 60000/meanRate;
-    let last = arr[arr.length-1];
-    while (last < t + 3000){
-      const rr = meanRR + (Math.random()-0.5)*meanRR*0.9;
-      const clamped = Math.max(meanRR*0.55, Math.min(meanRR*1.7, rr));
-      last = last + clamped;
-      arr.push(last);
-    }
-    while (arr.length>6 && arr[1] < t-3000) arr.shift();
-
-    let nearest = arr[0], best=Infinity;
-    for (let i=0;i<arr.length;i++){
-      const d=Math.abs(arr[i]-t);
-      if (d<best){ best=d; nearest=arr[i]; }
-    }
-    const dt = t-nearest;
-    let v = qrsAndT(dt,false);
-    v += 0.05*Math.sin(t*0.045) + 0.035*Math.sin(t*0.071+1.1) + 0.03*Math.sin(t*0.098+2.3);
-    return v;
-  }
-
-  function wenckebachSample(t, atrialRate){
-    const ap = 60000/atrialRate;
-    return cycleSample(t, ap*4, [
-      {t:'p',c:0},        {t:'qrs',c:160},
-      {t:'p',c:ap},        {t:'qrs',c:ap+220},
-      {t:'p',c:ap*2},      {t:'qrs',c:ap*2+300},
-      {t:'p',c:ap*3}
-    ]);
-  }
-
-  function mobitz2Sample(t, atrialRate){
-    const ap = 60000/atrialRate;
-    return cycleSample(t, ap*4, [
-      {t:'p',c:0},        {t:'qrs',c:180,w:true},
-      {t:'p',c:ap},        {t:'qrs',c:ap+180,w:true},
-      {t:'p',c:ap*2},      {t:'qrs',c:ap*2+180,w:true},
-      {t:'p',c:ap*3}
-    ]);
-  }
-
-  function ectopicBeatSample(t, rate, hasP, wide, compensatory){
-    const RR = 60000/rate;
-    const pf = 0.62;
-    const preBeats = 5;
-    const ectopicCenter = preBeats*RR + pf*RR;
-    const postInterval = compensatory ? (2*RR - pf*RR) : RR;
-    const nextCenter = ectopicCenter + postInterval;
-    const cycleLen = nextCenter + RR;
-    const events = [];
-    for (let i=0;i<=preBeats;i++){
-      events.push({t:'p', c:i*RR - 160});
-      events.push({t:'qrs', c:i*RR});
-    }
-    if (hasP) events.push({t:'p', c:ectopicCenter - 90});
-    events.push({t:'qrs', c:ectopicCenter, w:wide});
-    events.push({t:'p', c:nextCenter - 160});
-    events.push({t:'qrs', c:nextCenter});
-    return cycleSample(t, cycleLen, events);
-  }
-  function pacSample(t, rate){ return ectopicBeatSample(t, rate, true, false, false); }
-  function pjcSample(t, rate){ return ectopicBeatSample(t, rate, false, false, false); }
-  function pvcSample(t, rate){ return ectopicBeatSample(t, rate, false, true, true); }
-
-  function vfibSample(state, t){
-    if (state.env===undefined){ state.env=0.3; state.phases=[0.7,1.3,2.1,3.3,4.7]; }
-    state.env += (Math.random()-0.5)*0.02;
-    if (state.env<0.15) state.env=0.15;
-    if (state.env>0.55) state.env=0.55;
-    const freqs=[0.031,0.047,0.065,0.083,0.11];
-    let v=0;
-    for (let i=0;i<freqs.length;i++){ v += Math.sin(t*freqs[i]+state.phases[i]); }
-    return v*state.env*0.22;
-  }
-
-  function asystoleSample(){
-    return (Math.random()-0.5)*0.02;
-  }
-
-  /* ---------------------------------------------------------------
-     Rhythm library — identical clinical set to the bedside monitor
-     simulator, minus defibrillator-specific fields this tool doesn't use
-  --------------------------------------------------------------- */
-  const RHYTHMS = {
-    nsr: { label:'Normal Sinus Rhythm', group:'Sinus Rhythms', pulse:true, alarm:false,
-      rateLabel:'Heart Rate', defaultRate:78, minRate:60, maxRate:100,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-160},{t:'qrs',c:0}]) },
-    sinusbrady: { label:'Sinus Bradycardia', group:'Sinus Rhythms', pulse:true, alarm:false,
-      rateLabel:'Heart Rate', defaultRate:45, minRate:20, maxRate:59,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-160},{t:'qrs',c:0}]) },
-    sinustach: { label:'Sinus Tachycardia', group:'Sinus Rhythms', pulse:true, alarm:false,
-      rateLabel:'Heart Rate', defaultRate:132, minRate:101, maxRate:180,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-140},{t:'qrs',c:0}]) },
-    afib: { label:'Atrial Fibrillation', group:'Atrial Arrhythmias', pulse:true, alarm:false,
-      rateLabel:'Ventricular Response Rate', defaultRate:110, minRate:50, maxRate:170,
-      sample:(t,rate,state)=>afibSample(state,t,rate) },
-    aflutter: { label:'Atrial Flutter', group:'Atrial Arrhythmias', pulse:true, alarm:false,
-      rateLabel:'Ventricular Response Rate', defaultRate:150, minRate:50, maxRate:180,
-      sample:(t,rate)=>aflutterSample(t,rate) },
-    svt: { label:'Supraventricular Tachycardia (SVT)', group:'Atrial Arrhythmias', pulse:true, alarm:false,
-      rateLabel:'Heart Rate', defaultRate:182, minRate:150, maxRate:250,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'qrs',c:0}]) },
-    pac: { label:'Sinus Rhythm with PACs', group:'Atrial Arrhythmias', pulse:true, alarm:false,
-      rateLabel:'Underlying Sinus Rate', defaultRate:74, minRate:50, maxRate:110,
-      sample:(t,rate)=>pacSample(t,rate) },
-    avb1: { label:'First-Degree AV Block', group:'AV Conduction Blocks', pulse:true, alarm:false,
-      rateLabel:'Heart Rate', defaultRate:76, minRate:50, maxRate:100,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-280},{t:'qrs',c:0}]) },
-    wenckebach: { label:'2° AV Block, Type I (Wenckebach)', group:'AV Conduction Blocks', pulse:true, alarm:false,
-      rateLabel:'Atrial Rate', defaultRate:86, minRate:60, maxRate:130,
-      sample:(t,rate)=>wenckebachSample(t,rate) },
-    mobitz2: { label:'2° AV Block, Type II (Mobitz II)', group:'AV Conduction Blocks', pulse:true, alarm:false,
-      rateLabel:'Atrial Rate', defaultRate:75, minRate:60, maxRate:130,
-      sample:(t,rate)=>mobitz2Sample(t,rate) },
-    chb: { label:'Third-Degree (Complete) AV Block', group:'AV Conduction Blocks', pulse:true, alarm:false,
-      rateLabel:'Escape Rate', defaultRate:35, minRate:15, maxRate:50,
-      sample:(t,rate)=>chbSample(t,rate) },
-    pjc: { label:'Sinus Rhythm with PJCs', group:'Junctional Rhythms', pulse:true, alarm:false,
-      rateLabel:'Underlying Sinus Rate', defaultRate:74, minRate:50, maxRate:110,
-      sample:(t,rate)=>pjcSample(t,rate) },
-    vt: { label:'Ventricular Tachycardia (with pulse)', group:'Ventricular Arrhythmias', pulse:true, alarm:false,
-      rateLabel:'Heart Rate', defaultRate:168, minRate:100, maxRate:250,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'qrs',c:0,w:true}]) },
-    pvc: { label:'Sinus Rhythm with PVCs', group:'Ventricular Arrhythmias', pulse:true, alarm:false,
-      rateLabel:'Underlying Sinus Rate', defaultRate:72, minRate:50, maxRate:110,
-      sample:(t,rate)=>pvcSample(t,rate) },
-    vtpulseless: { label:'Ventricular Tachycardia (pulseless)', group:'Ventricular Arrhythmias', pulse:false, alarm:true,
-      rateLabel:'Heart Rate', defaultRate:195, minRate:100, maxRate:250,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'qrs',c:0,w:true}]) },
-    vfib: { label:'Ventricular Fibrillation', group:'Ventricular Arrhythmias', pulse:false, alarm:true,
-      rateLabel:null, defaultRate:null, minRate:null, maxRate:null,
-      sample:(t,rate,state)=>vfibSample(state,t) },
-    asystole: { label:'Asystole', group:'Pulseless / Lethal Rhythms', pulse:false, alarm:true,
-      rateLabel:null, defaultRate:null, minRate:null, maxRate:null,
-      sample:()=>asystoleSample() },
-    pea: { label:'Pulseless Electrical Activity (PEA)', group:'Pulseless / Lethal Rhythms', pulse:false, alarm:true,
-      rateLabel:'Heart Rate', defaultRate:42, minRate:20, maxRate:100,
-      sample:(t,rate)=>cycleSample(t,60000/rate,[{t:'p',c:-160},{t:'qrs',c:0}]) }
-  };
+  const W = window.EKGWave;
+  const RHYTHMS = W.buildRhythms({
+    vt:{alarm:true}, vtpulseless:{alarm:true}, vfib:{alarm:true}, asystole:{alarm:true}
+  });
 
   /* ---------------------------------------------------------------
      Engine constants
@@ -492,6 +304,10 @@
   const THRESHOLD = 0.5;
   const REFRACTORY = 200;
   const CHIME_REPEAT_MS = 1000;
+  const HR_ALARM_DELAY_MS = 3000;   // rate must stay out of limits this long before alarming
+
+  /* Heart-rate alarm limits, shared by every bed (set in the top bar) */
+  const hrLimits = { low:50, high:120 };
 
   /* The student display is silent: alarm chimes are played only from the
      instructor window, so students can't hear a rhythm change coming. */
@@ -640,6 +456,7 @@
       currentRate: RHYTHMS[defaultId].defaultRate || 78,
       rhythmState: {},
       isAlarming: false,
+      hrOutSince: null,
       silenced: false,
       chimeTimer: null
     };
@@ -702,6 +519,34 @@
       }
     }
 
+    /* A bed alarms on an alarm rhythm (VT, VF, asystole) at once, or when
+       its displayed heart rate stays outside the limits for 3 seconds. The
+       chime starts when the alarm begins; Silence lasts until it clears. */
+    function updateAlarm(){
+      const r = RHYTHMS[tile.currentId];
+      let hrAlarm = false;
+      const hr = tile.hrDisplay;
+      if (hr!==null && (hr < hrLimits.low || hr > hrLimits.high)){
+        if (tile.hrOutSince===null) tile.hrOutSince = tile.simTime;
+        hrAlarm = (tile.simTime - tile.hrOutSince) >= HR_ALARM_DELAY_MS;
+      } else {
+        tile.hrOutSince = null;
+      }
+      const want = !!r.alarm || hrAlarm;
+      if (want && !tile.isAlarming){
+        tile.silenced = false;
+        silenceBtn.classList.remove('silenced');
+        silenceBtn.textContent = 'Silence';
+        setAlarmVisual(true);
+        triggerAlarm();
+      } else if (!want && tile.isAlarming){
+        stopChime();
+        setAlarmVisual(false);
+      } else if (want){
+        silenceBtn.style.display = tile.silenced ? 'none' : 'block';
+      }
+    }
+
     function applyRhythm(id){
       tile.currentId = id;
       tile.rhythmState = {};
@@ -711,6 +556,7 @@
       tile.writeIndex = 0;
       tile.silenced = false;
       stopChime();
+      setAlarmVisual(false);
       silenceBtn.classList.remove('silenced');
       silenceBtn.textContent = 'Silence';
 
@@ -726,9 +572,8 @@
         rateInput.disabled = true;
       }
 
-      const isAlarm = !!r.alarm;
-      setAlarmVisual(isAlarm);
-      if (isAlarm) triggerAlarm();
+      tile.hrOutSince = null;
+      updateAlarm();
       updateVitals();
     }
 
@@ -738,9 +583,11 @@
     });
     rateInput.addEventListener('input', function(){
       const r = RHYTHMS[tile.currentId];
-      if (!r.rateLabel) return;
-      const v = parseInt(rateInput.value,10);
-      if (!isNaN(v)) tile.currentRate = v;
+      if (!r.rateLabel || rateInput.value.trim()==='') return;
+      tile.currentRate = W.clampRate(r, rateInput.value);
+    });
+    rateInput.addEventListener('change', function(){
+      if (RHYTHMS[tile.currentId].rateLabel) rateInput.value = tile.currentRate;
     });
     nibpSbpInput.addEventListener('input', function(){
       const v = parseInt(nibpSbpInput.value,10);
@@ -766,6 +613,8 @@
 
     tile.reset = function(){ rhythmSelect.value='nsr'; applyRhythm('nsr'); };
     tile.applyRhythm = applyRhythm;
+    tile.updateAlarm = updateAlarm;
+    tile.setRate = function(v){ tile.currentRate = v; if (RHYTHMS[tile.currentId].rateLabel) rateInput.value = v; };
     tile.updateVitals = updateVitals;
 
     tiles.push(tile);
@@ -846,8 +695,8 @@
      mix of rhythms so the board isn't blank/monotonous on load — none
      start in an alarm state, so nothing chimes the moment the page opens
   --------------------------------------------------------------- */
-  const DEFAULTS = ['nsr','sinustach','sinusbrady','afib','aflutter','wenckebach','pvc','svt'];
-  DEFAULTS.forEach(function(id, i){ createTile(i+1, id); });
+  const DEFAULTS = [['nsr',78],['sinustach',112],['sinusbrady',54],['afib',96],['aflutter',100],['wenckebach',86],['pvc',72],['avb1',76]];
+  DEFAULTS.forEach(function(d, i){ const t = createTile(i+1, d[0]); t.setRate(d[1]); });
 
   /* ---------------------------------------------------------------
      Top bar controls
@@ -859,6 +708,20 @@
   const alarmCountEl = document.getElementById('alarmCount');
   const openDisplayBtn = document.getElementById('openDisplayBtn');
   const displayStatusEl = document.getElementById('displayStatus');
+
+  const hrLowInput = document.getElementById('hrLowInput');
+  const hrHighInput = document.getElementById('hrHighInput');
+  function readLimits(){
+    const lo = parseInt(hrLowInput.value,10), hi = parseInt(hrHighInput.value,10);
+    if (!isNaN(lo)) hrLimits.low = Math.max(20, Math.min(100, lo));
+    if (!isNaN(hi)) hrLimits.high = Math.max(80, Math.min(250, hi));
+    if (hrLimits.high <= hrLimits.low) hrLimits.high = hrLimits.low + 1;
+  }
+  hrLowInput.addEventListener('input', readLimits);
+  hrHighInput.addEventListener('input', readLimits);
+  [hrLowInput, hrHighInput].forEach(function(el){
+    el.addEventListener('change', function(){ hrLowInput.value = hrLimits.low; hrHighInput.value = hrLimits.high; });
+  });
 
   soundToggle.addEventListener('change', function(){
     soundEnabled = soundToggle.checked;
@@ -890,6 +753,7 @@
 
   function buildSyncState(){
     return {
+      limits: { low: hrLimits.low, high: hrLimits.high },
       tiles: tiles.map(function(t){
         return { id: t.currentId, rate: t.currentRate,
                  sbp: t.nibpSBP, dbp: t.nibpDBP, spo2: t.spo2Value };
@@ -906,6 +770,7 @@
 
   function applyRemoteState(s){
     if (!s || !s.tiles) return;
+    if (s.limits){ hrLimits.low = s.limits.low; hrLimits.high = s.limits.high; }
     s.tiles.forEach(function(ts, i){
       const t = tiles[i];
       if (!t) return;
@@ -949,7 +814,7 @@
       const u = new URL(location.href);
       u.search = '?role=display';
       u.hash = '';
-      window.open(u.href, 'simStudentDisplay');
+      window.open(u.href, 'telemetryStudentDisplay');
     });
 
     setInterval(function(){
@@ -987,6 +852,7 @@
         tile.acc -= SAMPLE_INTERVAL;
       }
       updateHR(tile);
+      tile.updateAlarm();
       drawTile(tile);
       tile.hrValueEl.textContent = (tile.hrDisplay===null) ? '--' : String(tile.hrDisplay);
       if (tile.isAlarming) alarmCount++;
@@ -1005,47 +871,7 @@
 
 })();
 </script>
-<script>
-(function(){
-  'use strict';
-  var ACCESS_PASSWORD = "12345";
-  var SESSION_KEY = "telemetrySimAuth";
-  var gate = document.getElementById('telemetryGate');
-  var main = document.getElementById('appMain');
-  var pwInput = document.getElementById('telemetryGatePassword');
-  var errorMsg = document.getElementById('telemetryGateError');
-  var submitBtn = document.getElementById('telemetryGateSubmit');
-
-  function grantAccess(){
-    try{ sessionStorage.setItem(SESSION_KEY, 'granted'); }catch(e){ /* sessionStorage unavailable — gate still works, just re-prompts each load */ }
-    gate.style.display = 'none';
-    /* display:contents keeps the app's own layout (body flex/grid) exactly as it was before the gate was added */
-    main.style.display = 'contents';
-    try{ window.dispatchEvent(new Event('resize')); }catch(e){}
-  }
-
-  function attempt(){
-    if (pwInput.value === ACCESS_PASSWORD){
-      grantAccess();
-    } else {
-      errorMsg.style.display = 'block';
-      pwInput.value = '';
-      pwInput.focus();
-    }
-  }
-
-  submitBtn.addEventListener('click', attempt);
-  pwInput.addEventListener('keydown', function(e){ if (e.key === 'Enter') attempt(); });
-
-  var alreadyGranted = false;
-  try{ alreadyGranted = sessionStorage.getItem(SESSION_KEY) === 'granted'; }catch(e){}
-
-  if (alreadyGranted){
-    grantAccess();
-  } else {
-    pwInput.focus();
-  }
-})();
-</script>
+<script src="sim-gate.js?v=20261203a"></script>
+<script>SimGate({ prefix:'telemetry', key:'telemetrySimAuth', display:'contents' });</script>
 </body>
 </html>

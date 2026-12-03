@@ -2071,32 +2071,7 @@
   window.__ventSim = { E, S, PT, AL, M, FLAGS, advance, applyScenario: (id)=>{ if (!IS_DISPLAY) applyScenario(id); }, doAction, computeAbg, getAlarms:()=>activeAlarms, resetEngine };
 })();
 </script>
-<script>
-(function(){
-  'use strict';
-  var ACCESS_PASSWORD = "12345";
-  var SESSION_KEY = "ventSimAuth";
-  var gate = document.getElementById('ventGate');
-  var main = document.getElementById('appMain');
-  var pwInput = document.getElementById('ventGatePassword');
-  var errorMsg = document.getElementById('ventGateError');
-  var submitBtn = document.getElementById('ventGateSubmit');
-  function grantAccess(){
-    try{ sessionStorage.setItem(SESSION_KEY, 'granted'); }catch(e){}
-    gate.style.display = 'none';
-    main.style.display = 'contents';
-    try{ window.dispatchEvent(new Event('resize')); }catch(e){}
-  }
-  function attempt(){
-    if (pwInput.value === ACCESS_PASSWORD){ grantAccess(); }
-    else { errorMsg.style.display = 'block'; pwInput.value = ''; pwInput.focus(); }
-  }
-  submitBtn.addEventListener('click', attempt);
-  pwInput.addEventListener('keydown', function(e){ if (e.key === 'Enter') attempt(); });
-  var ok = false;
-  try{ ok = sessionStorage.getItem(SESSION_KEY) === 'granted'; }catch(e){}
-  if (ok) grantAccess(); else pwInput.focus();
-})();
-</script>
+<script src="sim-gate.js?v=20261203a"></script>
+<script>SimGate({ prefix:'vent', key:'ventSimAuth', display:'contents' });</script>
 </body>
 </html>
